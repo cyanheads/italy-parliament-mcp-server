@@ -1,0 +1,9 @@
+{
+  "italy-parliament-mcp-server": {
+    "command": "npx",
+    "args": ["-y", "@cyanheads/italy-parliament-mcp-server"],
+    "env": {
+      "MCP_TRANSPORT_TYPE": "stdio"
+    }
+  }
+}

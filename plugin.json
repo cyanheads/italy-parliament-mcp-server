@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "italy-parliament-mcp-server",
+  "version": "0.1.0",
+  "description": "Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament via MCP. STDIO or Streamable HTTP.",
+  "author": {
+    "name": "Casey Hand",
+    "email": "casey@caseyjhand.com",
+    "url": "https://caseyjhand.com"
+  },
+  "homepage": "https://github.com/cyanheads/italy-parliament-mcp-server#readme",
+  "repository": "https://github.com/cyanheads/italy-parliament-mcp-server",
+  "license": "Apache-2.0",
+  "keywords": [
+    "italy",
+    "parliament",
+    "legislation",
+    "bills",
+    "votes",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "stdio",
+    "streamable-http"
+  ]
+}
