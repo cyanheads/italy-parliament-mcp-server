@@ -178,8 +178,10 @@ function senateRecord(root: DebateRoot, details: DebateBinding[]): DebateRow {
 /** Hydrate only the roots selected for the return page, in bounded source batches. */
 export async function hydrateDebates(chamber: Chamber, roots: DebateRoot[], signal: AbortSignal) {
   const result = new Map<string, DebateRow>();
-  for (let start = 0; start < roots.length; start += 25) {
-    const batch = roots.slice(start, start + 25);
+  // Senate sends these queries over GET. Camera sends them in a POST body.
+  const batchSize = chamber === 'senato' ? 10 : 25;
+  for (let start = 0; start < roots.length; start += batchSize) {
+    const batch = roots.slice(start, start + batchSize);
     const [details, interventions] = await Promise.all([
       debateDetails(chamber, batch, signal),
       chamber === 'camera' ? cameraInterventions(batch, signal) : [],

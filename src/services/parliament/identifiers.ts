@@ -104,15 +104,21 @@ export function parseVoteKey(input: string): VoteKey {
   return { chamber, legislature, id, key: `${chamber}:${id}`, uri };
 }
 
-const billNumber = '[1-9]\\d*(?:-[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)?';
+/** A proposal number, optionally joined to other proposals and followed by a phase suffix. */
+export const billNumberPattern =
+  '[1-9][0-9]*(-[1-9][0-9]*)*(-[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)*)?';
+/** Camera also publishes the constitutional draft numbered 0 and unsplit numbers such as 21bis. */
+export const cameraBillNumberPattern = `(0|[1-9][0-9]*(bis|ter|quater)|${billNumberPattern})`;
+export const canonicalBillPhase = new RegExp(`^[CS]\\.${billNumberPattern}$`, 'u');
 const cameraAct = new RegExp(
-  `^https?://dati\\.camera\\.it/ocd/attocamera\\.rdf/ac([^_]+)_(${billNumber})$`,
+  `^https?://dati\\.camera\\.it/ocd/attocamera\\.rdf/ac([^_]+)_(${cameraBillNumberPattern})$`,
   'u',
 );
 const phaseKey = new RegExp(
-  `^(?:([^:\\s]+):)?(?:([CS])\\s*\\.\\s*|(?:DDL\\s+)?(S)\\s*\\.\\s*|(AC)\\s+)(${billNumber})$`,
+  `^(?:([^:\\s]+):)?(?:([CS])\\s*\\.\\s*|(?:DDL\\s+)?(S)\\s*\\.\\s*|(AC)\\s+)(${cameraBillNumberPattern})$`,
   'iu',
 );
+const senateBillNumber = new RegExp(`^${billNumberPattern}$`, 'u');
 
 /** Normalize a bill phase selector. A Senate phase URI needs index resolution for its bill number. */
 export function parseBillKey(input: string): BillKey {
@@ -122,10 +128,17 @@ export function parseBillKey(input: string): BillKey {
   const cameraUri = cameraAct.exec(value);
   const phase = phaseKey.exec(value);
   const term = cameraUri?.[1] ?? phase?.[1];
-  const number = cameraUri?.[2] ?? phase?.[5];
+  const selectedNumber = cameraUri?.[2] ?? phase?.[5];
   const legislature = term === undefined ? undefined : legislatureFromString(term);
-  if (!number || (term !== undefined && legislature === undefined)) throw invalidSelector('key');
   const chamber = (phase?.[2] ?? phase?.[3])?.toUpperCase() === 'S' ? 'senato' : 'camera';
+  if (
+    !selectedNumber ||
+    (term !== undefined && legislature === undefined) ||
+    (chamber === 'senato' && !senateBillNumber.test(selectedNumber))
+  )
+    throw invalidSelector('key');
+  const number =
+    chamber === 'camera' ? (cameraUri?.[2] ?? selectedNumber.toLowerCase()) : selectedNumber;
   if (legislature === undefined) return { chamber, number };
   const key = `${legislature}:${chamber === 'camera' ? 'C.' : 'S.'}${number}`;
   if (chamber === 'senato') return { chamber, legislature, number, key };

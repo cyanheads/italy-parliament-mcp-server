@@ -42,6 +42,7 @@ const coverageNotice = z.strictObject({
     'upstream_unavailable',
     'upstream_timeout',
     'upstream_invalid_response',
+    'upstream_response_too_large',
   ]),
 });
 const cursorState = z.strictObject({

@@ -7,7 +7,7 @@ import { formatResult } from '../../../services/parliament/result-format.js';
 
 export const searchQuestionsTool = tool('itparl_search_questions', {
   description:
-    'Find Italian parliamentary oversight acts by chamber, legislature, act type, signatory, or presentation date. Camera acts can also be filtered by recipient office and completion. Returns source links and a cursor.',
+    'Find Italian parliamentary oversight acts by chamber, legislature, act type, signatory, or presentation date. Recipient office and completion filters search Camera only. Find exact act types in the question_types topic of itparl_list_reference.',
   annotations: { readOnlyHint: true },
   input: questionInput,
   output: questionOutput,
@@ -16,7 +16,8 @@ export const searchQuestionsTool = tool('itparl_search_questions', {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A date interval, legislature, or chamber selector conflicts with the source coverage.',
-      recovery: 'Choose a published legislature or question type and check the chamber and dates.',
+      recovery:
+        'Check the legislature and date interval. Select Camera when filtering by recipient office or completion.',
       thrownBy: 'service',
     },
     {

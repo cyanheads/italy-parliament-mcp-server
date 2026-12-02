@@ -16,6 +16,8 @@ type Input = z.infer<typeof questionInput>;
 type Act = z.infer<typeof questionRow>;
 type Row = Record<string, RdfTerm>;
 const toolName = 'itparl_search_questions';
+const senatePrefixes =
+  'PREFIX osr:<http://dati.senato.it/osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>';
 const prefixes =
   'PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX osr:<http://dati.senato.it/osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX dcterms:<http://purl.org/dc/terms/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>';
 const dataset = (chamber: Chamber) =>
@@ -32,6 +34,7 @@ const pageState = z.strictObject({
           'upstream_rate_limited',
           'upstream_unavailable',
           'upstream_invalid_response',
+          'upstream_response_too_large',
         ]),
       }),
     )
@@ -176,45 +179,62 @@ async function getPage(
 type QuestionRoot = ReturnType<typeof rootAct>;
 
 async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSignal) {
-  for (let start = 0; start < roots.length; start += 20) {
-    const batch = roots.slice(start, start + 20);
+  // Senate sends these queries over GET. Camera sends them in a POST body.
+  const batchSize = chamber === 'senato' ? 10 : 20;
+  const detailPrefixes = chamber === 'senato' ? senatePrefixes : prefixes;
+  for (let start = 0; start < roots.length; start += batchSize) {
+    const batch = roots.slice(start, start + batchSize);
     const ids = batch.map(({ position }) => iri(chamber, position.id));
-    const matches = `FILTER(${ids.map((id) => `?act=${id}`).join(' || ')})`;
-    // Query the few record properties needed by the tool separately from signatories and offices.
-    const predicates =
+    const matches =
       chamber === 'camera'
-        ? ['dc:title', 'ocd:concluso', 'dc:relation', 'dcterms:isReferencedBy', 'dc:creator']
-        : ['rdfs:label', 'osr:esito', 'osr:URLTesto'];
-    const recordQuery = `SELECT DISTINCT ?act ?p ?value ${dataset(chamber)} WHERE { ?act ?p ?value . ${matches} FILTER(${predicates.map((p) => `?p=${p}`).join(' || ')}) }`;
+        ? `VALUES ?act { ${ids.join(' ')} }`
+        : `FILTER(${ids.map((id) => `?act=${id}`).join(' || ')})`;
+    // Query the few record properties needed by the tool separately from signatories and offices.
+    const recordQuery =
+      chamber === 'camera'
+        ? `SELECT DISTINCT ?act ?title ?done ?relation ?reference ?creator ${dataset(chamber)} WHERE { ${matches} { { ?act dc:title ?title } UNION { ?act ocd:concluso ?done } UNION { ?act dc:relation ?relation } UNION { ?act dcterms:isReferencedBy ?reference } UNION { ?act dc:creator ?creator } } }`
+        : `SELECT DISTINCT ?act ?p ?value WHERE { ?act ?p ?value . ${matches} FILTER(?p=rdfs:label || ?p=osr:esito || ?p=osr:URLTesto) }`;
     const signerQuery =
       chamber === 'camera'
-        ? `SELECT DISTINCT ?act ?p ?person ?first ?last FROM <http://dati.camera.it/ocd/> WHERE { ?act ?p ?person . ${matches} FILTER(?p=ocd:primo_firmatario || ?p=ocd:altro_firmatario) OPTIONAL { ?person foaf:firstName ?first; foaf:surname ?last } }`
+        ? `SELECT DISTINCT ?act ?p ?person ?first ?last ${dataset(chamber)} WHERE { ${matches} VALUES ?p { ocd:primo_firmatario ocd:altro_firmatario } ?act ?p ?person . OPTIONAL { ?person foaf:firstName ?first; foaf:surname ?last } }`
         : `SELECT DISTINCT ?act ?sig ?person ?name WHERE { ?act osr:iniziativa ?sig . ${matches} OPTIONAL { ?sig osr:senatore ?person } OPTIONAL { ?sig osr:presentatore ?name } }`;
     const [records, signers, offices] = await Promise.all([
-      select(chamber, `${prefixes} ${recordQuery}`, signal),
-      select(chamber, `${prefixes} ${signerQuery}`, signal),
+      select(chamber, `${detailPrefixes} ${recordQuery}`, signal),
+      select(chamber, `${detailPrefixes} ${signerQuery}`, signal),
       chamber === 'camera'
         ? select(
             chamber,
-            `${prefixes} SELECT DISTINCT ?act ?office ?name FROM <http://dati.camera.it/ocd/> WHERE { ?act ocd:destinatario ?office . ${matches} OPTIONAL { ?office rdfs:label ?name } }`,
+            `${prefixes} SELECT DISTINCT ?act ?office ?name ${dataset(chamber)} WHERE { ${matches} ?act ocd:destinatario ?office . OPTIONAL { ?office rdfs:label ?name } }`,
             signal,
           )
         : undefined,
     ]);
+    if (
+      chamber === 'camera' &&
+      [records, signers, offices].some((result) => result && result.rows.length >= 10_000)
+    )
+      throw serviceUnavailable('Camera oversight details reached the 10,000-row ceiling.', {
+        chamber,
+        reason: 'upstream_invalid_response',
+        recovery: { hint: 'Retry with a smaller limit to retrieve complete act details.' },
+      });
     for (const { item, position } of batch) {
       const fields = records.rows.filter((row) => row.act?.value === position.id);
       for (const field of fields) {
-        const p = field.p?.value,
-          value = field.value?.value;
-        if (!value || !p) continue;
-        if (p.endsWith('/title') || p.endsWith('#label')) item.title = value.trim();
-        if (p.endsWith('/concluso') && ['0', '1'].includes(value)) item.concluded = value === '1';
-        if (p.endsWith('/esito')) item.outcome = value;
-        if (
-          (p.endsWith('/URLTesto') || p.endsWith('/isReferencedBy') || p.endsWith('/relation')) &&
-          !item.texts.some((link) => link.url === value)
-        )
-          item.texts.push({ url: value });
+        const predicate = field.p?.value;
+        const value = field.value?.value;
+        const title = field.title?.value ?? (predicate?.endsWith('#label') ? value : undefined);
+        const done = field.done?.value;
+        if (title) item.title = title.trim();
+        if (done === '0' || done === '1') item.concluded = done === '1';
+        if (value && predicate?.endsWith('/esito')) item.outcome = value;
+        for (const url of [
+          field.relation?.value,
+          field.reference?.value,
+          predicate?.endsWith('/URLTesto') ? value : undefined,
+        ]) {
+          if (url && !item.texts.some((link) => link.url === url)) item.texts.push({ url });
+        }
       }
       const signatures = signers.rows.filter((row) => row.act?.value === position.id);
       const first =
@@ -225,7 +245,7 @@ async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSig
                 row.sig?.value ===
                 `http://dati.senato.it/iniziativa/INIZ-SINDISP-${position.id.slice(base.senato.length)}-1`,
             );
-      const cameraCreator = fields.find((row) => row.p?.value.endsWith('/creator'))?.value?.value;
+      const cameraCreator = fields.find((row) => row.creator)?.creator?.value;
       const name =
         first?.name?.value ??
         (first?.first && first.last ? `${first.first.value} ${first.last.value}` : cameraCreator);

@@ -12,6 +12,7 @@ function partialNotice(chamber: Chamber, error: unknown): Notice | undefined {
     case 'upstream_unavailable':
     case 'upstream_timeout':
     case 'upstream_invalid_response':
+    case 'upstream_response_too_large':
       return {
         code: 'partial_source_coverage',
         chamber,

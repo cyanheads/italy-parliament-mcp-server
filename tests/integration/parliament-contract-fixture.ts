@@ -3,6 +3,10 @@ import type { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { expect, vi } from 'vitest';
 import { z } from 'zod';
 
+vi.mock('@/services/parliament/upstream-fetch.js', () => ({
+  fetchUpstream: (url: URL, init: RequestInit) => fetch(url, init),
+}));
+
 export const camera = 'http://dati.camera.it/ocd/';
 export const senate = 'http://dati.senato.it/';
 export const dc = 'http://purl.org/dc/elements/1.1/';

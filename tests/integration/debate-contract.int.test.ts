@@ -15,6 +15,68 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('hydrates a full Senate intervention page and continues through the equal-date tail', async () => {
+  const ids = Array.from({ length: 103 }, (_, index) => `int_aula-193103-481-${193103 - index}`);
+  const intervention = (id: string) => `${senate}intervento/${id}`;
+  const hydrated = new Set<string>();
+  installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    if (query.includes('SELECT DISTINCT ?root ?term')) {
+      expect(query).toContain('LIMIT 101');
+      const selected = query.includes(
+        `STR(?root) < "${intervention('int_aula-193103-481-193004')}"`,
+      )
+        ? ids.slice(100)
+        : ids.slice(0, 101);
+      return selected.map((id) => ({
+        root: uri(intervention(id)),
+        sitting: uri(`${senate}sedutaassemblea/19-481`),
+        term: literal('19'),
+        day: literal('2026-09-09'),
+      }));
+    }
+    const params = new URLSearchParams({ query, format: 'application/sparql-results+json' });
+    if (Buffer.byteLength(`https://dati.senato.it/sparql?${params}`) > 1900)
+      return new Response('', { status: 414 });
+    return ids
+      .filter((id) => query.includes(`<${intervention(id)}>`))
+      .map((id) => {
+        hydrated.add(id);
+        return {
+          root: uri(intervention(id)),
+          number: literal('481'),
+          senator: uri(`${senate}senatore/4512`),
+          name: literal('Ada Rossi'),
+          agenda: uri(`${senate}oggettotrattazione/19-481-1`),
+          agendaTitle: literal('Discussione generale'),
+          phase: literal('S.2066'),
+          phaseTerm: literal('19'),
+        };
+      });
+  });
+  const input = { chamber: 'senato', legislature: 19, limit: 100 } as const;
+  const first = expectParity(await runToolContract(searchDebatesTool, input));
+  expect(hydrated).toEqual(new Set(ids.slice(0, 100)));
+  const next = expectParity(
+    await runToolContract(searchDebatesTool, { ...input, cursor: continuation(first) }),
+  );
+  for (const [page, expected] of [
+    [first, ids.slice(0, 100)],
+    [next, ids.slice(100)],
+  ] as const) {
+    const output = searchDebatesTool.output.parse(page);
+    expect(output.items.map((item) => item.key)).toEqual(expected.map((id) => `senato:${id}`));
+    expect(output.items.at(-1)).toMatchObject({
+      sitting: { key: 'senato:19-481', number: '481' },
+      senator: { member_id: 'senato:4512', name: 'Ada Rossi' },
+      agenda_item: { key: 'senato:19-481-1', title: 'Discussione generale' },
+      bill_key: '19:S.2066',
+    });
+    expect(output.sources.map(({ chamber }) => chamber)).toEqual(['senato']);
+  }
+  expect(next.next_cursor).toBeNull();
+});
+
 it('keeps bill index lookups separate from completed debate coverage across pages', async () => {
   const iter = `${senate}iterDdl/55686`;
   const cameraBill = `${camera}attocamera.rdf/ac19_3189`;

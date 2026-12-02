@@ -12,6 +12,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { z } from 'zod';
+import { fetchUpstream, type ParliamentRequest } from './upstream-fetch.js';
 
 export const chamberSchema = z.enum(['camera', 'senato']).describe('Italian Parliament chamber.');
 export type Chamber = z.infer<typeof chamberSchema>;
@@ -80,6 +81,7 @@ export interface AskResult {
 }
 
 export interface QueryOptions {
+  maxResponseBytes?: number;
   raw?: boolean;
   ttlMs?: number;
 }
@@ -131,6 +133,8 @@ const pacing = {
 const oneHourMs = 3_600_000;
 const deadlineMs = 25_000;
 const cacheMaxBytes = 16 * 1024 * 1024;
+// A single upstream result may be as large as the entire serialized result cache.
+const responseMaxBytes = cacheMaxBytes;
 const cache = new Map<string, { json: string; expiresAt: number; sizeBytes: number }>();
 let cachedBytes = 0;
 
@@ -153,6 +157,55 @@ function storeCached(key: string, json: string, ttlMs: number) {
 }
 
 const jsonMime = 'application/sparql-results+json';
+const diagnosticMaxBytes = 256;
+export const responseTooLargeRecovery =
+  'Use a smaller LIMIT, narrower filters or fewer projected fields. For paginated tools, use a smaller limit and continue with next_cursor.';
+
+function responseTooLarge(chamber: Chamber, limitBytes: number) {
+  return serviceUnavailable(
+    `The ${chamber} endpoint returned more than ${limitBytes} bytes of SPARQL data.`,
+    {
+      chamber,
+      reason: 'upstream_response_too_large',
+      recovery: { hint: responseTooLargeRecovery },
+    },
+  );
+}
+
+async function discardBody(body: ReadableStream<Uint8Array> | null) {
+  try {
+    await body?.cancel();
+  } catch {
+    // Cleanup must preserve the error already determined from response headers.
+  }
+}
+
+/** Fetch decodes Content-Encoding before exposing bytes through the response stream. */
+async function readBody(
+  body: ReadableStream<Uint8Array> | null,
+  limitBytes: number,
+  mode: 'complete' | 'prefix',
+): Promise<string | undefined> {
+  if (!body) return '';
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = limitBytes;
+  let text = '';
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) return text + decoder.decode();
+      const { value } = part;
+      if (mode === 'complete' && value.byteLength > remaining) return undefined;
+      text += decoder.decode(value.subarray(0, remaining), { stream: true });
+      remaining -= value.byteLength;
+      if (mode === 'prefix' && remaining <= 0) return text;
+    }
+  } finally {
+    reader.releaseLock();
+    await discardBody(body);
+  }
+}
 
 function invalidResponse(chamber: Chamber) {
   return serviceUnavailable(`The ${chamber} endpoint returned invalid SPARQL JSON.`, {
@@ -208,7 +261,7 @@ class RetryableRequest extends Error {
   }
 }
 
-function retryAfter(response: Response): number | undefined {
+function retryAfter(response: Awaited<ReturnType<typeof fetchUpstream>>): number | undefined {
   const value = response.headers.get('retry-after');
   if (!value) return;
   if (/^\d+$/u.test(value)) {
@@ -227,11 +280,12 @@ async function fetchQuery(
   text: string,
   raw: boolean,
   signal: AbortSignal,
+  maxResponseBytes: number,
 ): Promise<unknown> {
   const endpoint = new URL(endpoints[chamber]);
   const headers = new Headers({ Accept: jsonMime, 'User-Agent': 'italy-parliament-mcp-server' });
   const params = new URLSearchParams({ query: text });
-  const init: RequestInit = { headers, credentials: 'omit', redirect: 'manual', signal };
+  const init: ParliamentRequest = { headers, credentials: 'omit', redirect: 'manual', signal };
   if (chamber === 'camera') {
     init.method = 'POST';
     headers.set('Content-Type', 'application/x-www-form-urlencoded');
@@ -241,9 +295,9 @@ async function fetchQuery(
     endpoint.search = params.toString();
   }
 
-  let response: Response;
+  let response: Awaited<ReturnType<typeof fetchUpstream>>;
   try {
-    response = await fetch(endpoint, init);
+    response = await fetchUpstream(endpoint, init);
   } catch {
     signal.throwIfAborted();
     throw new RetryableRequest(300);
@@ -251,22 +305,9 @@ async function fetchQuery(
 
   const mime = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
   const status = response.status;
-  const readBody =
-    response.ok ||
-    (mime === 'text/plain' && (status === 400 || status === 500)) ||
-    (chamber === 'senato' && status === 403 && mime === 'text/html');
-  let body = '';
-  if (readBody) {
-    try {
-      body = await response.text();
-    } catch {
-      signal.throwIfAborted();
-      if (response.ok) throw new RetryableRequest(300);
-      throw unavailable(chamber, status);
-    }
-  } else {
-    await response.body?.cancel();
-  }
+  const json = mime === jsonMime || mime === 'application/json';
+  const diagnostic = mime === 'text/plain' && (status === 400 || status === 500);
+  if (!(response.ok && json) && !diagnostic) await discardBody(response.body);
   if (status === 429) {
     const retryAfterMs = retryAfter(response);
     throw rateLimited(`The ${chamber} SPARQL endpoint is rate limited.`, {
@@ -277,24 +318,32 @@ async function fetchQuery(
   }
   if (status === 502 || status === 504) throw timedOut(chamber);
   if (status === 503) throw new RetryableRequest(retryAfter(response) ?? 300, status);
-  if (mime === 'text/plain' && status === 400 && /^\s*Virtuoso 37000 Error SP030\b/u.test(body)) {
-    throw rejected(chamber, raw, 'query_syntax', 'Virtuoso SP030 syntax error.');
-  }
-  if (mime === 'text/plain' && status === 500 && /^\s*Virtuoso 22023 Error SR353\b/u.test(body)) {
-    throw rejected(
-      chamber,
-      raw,
-      'query_sort_window',
-      'Virtuoso SR353 sorted window exceeds 10,000 rows.',
-    );
+  if (diagnostic) {
+    let prefix: string | undefined;
+    try {
+      prefix = await readBody(response.body, diagnosticMaxBytes, 'prefix');
+    } catch {
+      signal.throwIfAborted();
+      throw unavailable(chamber, status);
+    }
+    if (status === 400 && /^\s*Virtuoso 37000 Error SP030\b/u.test(prefix ?? '')) {
+      throw rejected(chamber, raw, 'query_syntax', 'Virtuoso SP030 syntax error.');
+    }
+    if (status === 500 && /^\s*Virtuoso 22023 Error SR353\b/u.test(prefix ?? '')) {
+      throw rejected(
+        chamber,
+        raw,
+        'query_sort_window',
+        'Virtuoso SR353 sorted window exceeds 10,000 rows.',
+      );
+    }
   }
   if (
     chamber === 'senato' &&
     status === 403 &&
     mime === 'text/html' &&
     /\bUNION\s*\{\s*SELECT\b/iu.test(text) &&
-    (/Pagina non accessibile/iu.test(body) ||
-      /cloudfront/i.test(response.headers.get('x-cache') ?? ''))
+    /cloudfront/i.test(response.headers.get('x-cache') ?? '')
   ) {
     throw rejected(
       chamber,
@@ -312,7 +361,26 @@ async function fetchQuery(
     });
   }
   if (!response.ok || mime === 'text/html') throw unavailable(chamber, status);
-  if (mime !== jsonMime && mime !== 'application/json') throw invalidResponse(chamber);
+  if (!json) throw invalidResponse(chamber);
+  const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
+  const length = response.headers.get('content-length');
+  if (
+    (!encoding || encoding === 'identity') &&
+    length &&
+    /^\d+$/u.test(length) &&
+    Number(length) > maxResponseBytes
+  ) {
+    await discardBody(response.body);
+    throw responseTooLarge(chamber, maxResponseBytes);
+  }
+  let body: string | undefined;
+  try {
+    body = await readBody(response.body, maxResponseBytes, 'complete');
+  } catch {
+    signal.throwIfAborted();
+    throw new RetryableRequest(300);
+  }
+  if (body === undefined) throw responseTooLarge(chamber, maxResponseBytes);
   try {
     return JSON.parse(body);
   } catch {
@@ -328,11 +396,12 @@ async function query<T>(
   options: QueryOptions,
   parse: (payload: unknown) => T | undefined,
 ): Promise<T> {
-  const { raw = false, ttlMs = oneHourMs } = options;
+  const { raw = false, ttlMs = oneHourMs, maxResponseBytes = responseMaxBytes } = options;
   const deadline = AbortSignal.timeout(deadlineMs);
   const signal = AbortSignal.any([caller, deadline]);
   const startedAt = performance.now();
-  const key = raw || ttlMs <= 0 ? undefined : JSON.stringify([chamber, form, ttlMs, text]);
+  const key =
+    raw || ttlMs <= 0 ? undefined : JSON.stringify([chamber, form, ttlMs, maxResponseBytes, text]);
   try {
     signal.throwIfAborted();
     if (key !== undefined) {
@@ -355,7 +424,7 @@ async function query<T>(
       try {
         const result = await pacing[chamber].run(
           async (attemptSignal) => {
-            const payload = await fetchQuery(chamber, text, raw, attemptSignal);
+            const payload = await fetchQuery(chamber, text, raw, attemptSignal, maxResponseBytes);
             const parsed = parse(payload);
             if (parsed === undefined) throw invalidResponse(chamber);
             return parsed;

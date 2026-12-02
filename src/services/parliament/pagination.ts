@@ -75,6 +75,27 @@ function sorted(value: unknown): unknown {
   return source;
 }
 
+/** Compare only the values present in the normalized filter shape. */
+function matchesFilters(submitted: unknown, expected: unknown): boolean {
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(submitted) || submitted.length !== expected.length) return false;
+    for (const [index, entry] of expected.entries()) {
+      if (!matchesFilters(submitted[index], entry ?? null)) return false;
+    }
+    return true;
+  }
+  if (expected === null || typeof expected !== 'object') return submitted === expected;
+  if (submitted === null || typeof submitted !== 'object' || Array.isArray(submitted)) return false;
+  const actual: Record<string, unknown> = submitted as Record<string, unknown>;
+  const entries = Object.entries(expected).filter(([, entry]) => entry !== undefined);
+  return (
+    Object.keys(actual).length === entries.length &&
+    entries.every(
+      ([key, entry]) => Object.hasOwn(actual, key) && matchesFilters(actual[key], entry),
+    )
+  );
+}
+
 /** Encode the normalized filters and continuation state for this tool. */
 export function encodeCursor(tool: string, filters: unknown, after: unknown): string {
   return Buffer.from(
@@ -116,7 +137,7 @@ export function decodeCursor<Schema extends z.ZodType>(
   if (
     !envelope.success ||
     envelope.data.tool !== tool ||
-    JSON.stringify(sorted(envelope.data.filters)) !== JSON.stringify(sorted(filters))
+    !matchesFilters(envelope.data.filters, filters)
   ) {
     throw invalidCursor();
   }

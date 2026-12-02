@@ -18,6 +18,8 @@
 /node_modules/.vitest-cache/
 /logs/
 /.cache/
+/.storage/
+/data/
 /.github/
 /.vscode/
 /.claude-plugin/

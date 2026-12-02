@@ -8,7 +8,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { noticeSchema } from '../../../services/parliament/pagination.js';
 import { querySparql } from '../../../services/parliament/raw-query.js';
 import { formatResult } from '../../../services/parliament/result-format.js';
-import { chamberSchema, sourceSchema } from '../../../services/parliament/sparql-client.js';
+import {
+  chamberSchema,
+  responseTooLargeRecovery,
+  sourceSchema,
+} from '../../../services/parliament/sparql-client.js';
 
 const rdfTerm = z.strictObject({
   value: z.string(),
@@ -137,6 +141,13 @@ export const querySparqlTool = tool('itparl_query_sparql', {
       thrownBy: 'service',
     },
     {
+      reason: 'upstream_response_too_large',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The selected endpoint exceeded the decoded response size limit.',
+      recovery: responseTooLargeRecovery,
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_invalid_response',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The selected endpoint returned an invalid SPARQL response.',
@@ -147,7 +158,5 @@ export const querySparqlTool = tool('itparl_query_sparql', {
   handler(input, ctx) {
     return querySparql(input, ctx.signal, (total) => ctx.enrich.total(total));
   },
-  format(result) {
-    return formatResult(result);
-  },
+  format: formatResult,
 });

@@ -11,7 +11,7 @@
   "homepage": "https://github.com/cyanheads/italy-parliament-mcp-server#readme",
   "repository": "https://github.com/cyanheads/italy-parliament-mcp-server",
   "license": "Apache-2.0",
-  "keywords": ["italy","parliament","legislation","bills","votes","mcp","mcp-server","model-context-protocol","stdio","streamable-http"],
+  "keywords": ["italy","parliament","legislation","bills","votes","mcp","mcp-server","model-context-protocol","ai-agents","ai-tools","typescript","cyanheads","stdio","streamable-http"],
   "mcpServers": {
     "italy-parliament-mcp-server": {
       "command": "npx",

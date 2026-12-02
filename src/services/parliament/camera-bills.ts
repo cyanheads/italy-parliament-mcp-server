@@ -3,13 +3,12 @@ import {
   type BillBindings,
   type BillFilters,
   type BillOrder,
-  billAfter,
   billDate,
   billDetailCache,
   billPrefixes,
   cameraActPrefix,
   cameraLegislature,
-  dateFilters,
+  compareBillOrder,
   invalidBillData,
   ocd,
   readBillCollection,
@@ -17,7 +16,12 @@ import {
   uniqueRecords,
 } from './bill-query.js';
 import type { BillPhase } from './bill-schema.js';
-import { type Legislature, type MemberId, parseBillKey } from './identifiers.js';
+import {
+  cameraBillNumberPattern,
+  type Legislature,
+  type MemberId,
+  parseBillKey,
+} from './identifiers.js';
 import { select } from './sparql-client.js';
 import { rdfLiteral, textIndexExpression } from './sparql-literal.js';
 
@@ -25,6 +29,7 @@ const graph = `FROM <${ocd}>`;
 const base = '?root a ocd:atto; dc:title ?title .';
 const orderDate =
   'COALESCE(REPLACE(STR(?published), "^([0-9]{4})([0-9]{2})([0-9]{2})$", "$1-$2-$3"), "")';
+const cameraDateLiteral = (date: string) => rdfLiteral(date.replaceAll('-', ''));
 const state =
   '?root ocd:rif_statoIter ?event . ?event dc:type ?status . OPTIONAL { ?event dc:date ?statusDate }';
 const latestState = `${state}
@@ -83,7 +88,7 @@ function cameraTitle(row: BillBindings, root: string, order = 1): BillPhase {
   return {
     key: parsed.key,
     chamber: 'camera',
-    number: parsed.number,
+    number: textField(row, 'number') ?? parsed.number,
     order,
     title,
     uri: root,
@@ -96,12 +101,14 @@ function cameraTitle(row: BillBindings, root: string, order = 1): BillPhase {
   };
 }
 
-const fields = `OPTIONAL { ?root dc:date ?published }
+const fields = `OPTIONAL { ?root dc:identifier ?number }
+  OPTIONAL { ?root dc:date ?published }
   OPTIONAL { ?root dcterms:isReferencedBy ?page }
   OPTIONAL { ?root ocd:iniziativa ?initiative }
   OPTIONAL { ?root ocd:rif_natura ?natureUri . OPTIONAL { ?natureUri rdfs:label ?nature } }
-  OPTIONAL { ${latestState} }`;
-const columns = '?root ?title ?published ?page ?initiative ?natureUri ?nature ?status ?statusDate';
+  OPTIONAL { ${state} }`;
+const columns =
+  '?root ?title ?published ?page ?initiative ?natureUri ?nature ?status ?statusDate ?event ?number';
 
 /** Select historical root acts in date/key order before fetching their summary fields. */
 export async function searchCameraBills(
@@ -112,9 +119,11 @@ export async function searchCameraBills(
   limit: number,
   signal: AbortSignal,
 ) {
-  const { query, nature, initiative, status } = filters;
+  const { query, nature, initiative, status, date_from, date_to } = filters;
+  const sameDate = date_from && date_from === date_to;
   const conditions = [
     cameraTerm(term),
+    `FILTER(REGEX(STR(?root), ${rdfLiteral(`^${cameraActPrefix.replaceAll('.', '[.]')}${term}_${cameraBillNumberPattern}$`)}))`,
     query &&
       `?root dc:title ?indexedTitle . ?indexedTitle bif:contains ${textIndexExpression(query)} .`,
     nature &&
@@ -124,22 +133,30 @@ export async function searchCameraBills(
     status && `${latestState} FILTER(STR(?status) = ${rdfLiteral(status)})`,
     member && signaturePattern(member, term),
     `OPTIONAL { ?root dc:date ?published } BIND(${orderDate} AS ?date)`,
-    dateFilters(filters, '?date'),
-    billAfter(after, '?date'),
+    date_from && `FILTER(STR(?published) ${sameDate ? '=' : '>='} ${cameraDateLiteral(date_from)})`,
+    date_to && !sameDate && `FILTER(STR(?published) <= ${cameraDateLiteral(date_to)})`,
+    after && `FILTER(!BOUND(?published) || STR(?published) <= ${cameraDateLiteral(after[0])})`,
   ]
     .filter(Boolean)
     .join('\n');
-  const { rows } = await cameraSelect(
-    '?root ?date',
-    `${base} ${conditions}`,
-    `ORDER BY DESC(?date) DESC(STR(?root)) LIMIT ${limit}`,
-    signal,
-  );
-  return rows.map((row): BillOrder => {
-    const uri = row.root?.value;
-    if (!uri?.startsWith(cameraActPrefix)) invalidBillData('camera');
-    return [row.date?.value ?? '', uri];
-  });
+  const page: BillOrder[] = [];
+  // Scan the cursor's date inclusively so records with the same date keep their URI order.
+  for (let offset = 0; ; offset += limit) {
+    const { rows } = await cameraSelect(
+      '?root ?date',
+      `${base} ${conditions}`,
+      `ORDER BY DESC(?date) DESC(STR(?root)) LIMIT ${limit}${offset ? ` OFFSET ${offset}` : ''}`,
+      signal,
+    );
+    for (const row of rows) {
+      const uri = row.root?.value;
+      if (!uri?.startsWith(cameraActPrefix)) invalidBillData('camera');
+      const item: BillOrder = [row.date?.value ?? '', uri];
+      if (!after || compareBillOrder(after, item) < 0) page.push(item);
+      if (page.length === limit) return page;
+    }
+    if (rows.length < limit) return page;
+  }
 }
 
 /** Read published summary fields for a batch selected by the Camera root query. */
@@ -153,7 +170,7 @@ export async function readCameraBills(keys: readonly string[], signal: AbortSign
   const { rows } = await cameraSelect(
     columns,
     `VALUES ?root { ${values.join(' ')} } ${base} ${fields}`,
-    '',
+    'ORDER BY DESC(COALESCE(STR(?statusDate), "")) DESC(STR(?event))',
     signal,
     true,
   );
@@ -161,7 +178,7 @@ export async function readCameraBills(keys: readonly string[], signal: AbortSign
   for (const row of rows) {
     const root = row.root?.value;
     if (!root) invalidBillData('camera');
-    phases.set(root, cameraTitle(row, root));
+    if (!phases.has(root)) phases.set(root, cameraTitle(row, root));
   }
   return phases;
 }
@@ -214,8 +231,8 @@ export async function hydrateCameraBills(phases: readonly BillPhase[], signal: A
   const [texts, signatures, printed, appointments, assignments, states, transmission] =
     await Promise.all([
       read(
-        '?link ?type ?label',
-        `{ ?root dc:relation ?link . FILTER(REGEX(STR(?link), "\\\\.pdf($|[?#])", "i")) }
+        '?link ?type ?label ?version',
+        `{ ?root dc:relation ?link }
       UNION { ?root ocd:rif_versioneTestoAtto ?version . ?version dc:relation ?link .
         OPTIONAL { ?version dc:type ?type } OPTIONAL { ?version dc:title ?label } }`,
       ),
@@ -301,7 +318,7 @@ export async function hydrateCameraBills(phases: readonly BillPhase[], signal: A
         rowsOf(texts).flatMap((row) => {
           const url = row.link?.value;
           const label = textField(row, 'label');
-          return url
+          return url && (row.version || /\.pdf($|[?#])/iu.test(url))
             ? [{ kind: textField(row, 'type') ?? 'pdf', url, ...(label && { label }) }]
             : [];
         }),

@@ -3,6 +3,7 @@
  */
 
 import { tool } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatResult } from '../../../services/parliament/result-format.js';
 import { searchVotesInput, searchVotesOutput } from '../../../services/parliament/vote-schema.js';
 import { searchVotes } from '../../../services/parliament/votes.js';
@@ -14,6 +15,24 @@ export const searchVotesTool = tool('itparl_search_votes', {
   annotations: { readOnlyHint: true },
   input: searchVotesInput,
   output: searchVotesOutput,
+  errors: [
+    {
+      reason: 'invalid_selector',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A bill, member, or legislature selector is invalid or conflicts with another filter.',
+      recovery:
+        'Check the identifiers and legislatures topics in itparl_list_reference. Use a bill key from the same legislature as the search.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_cursor',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The vote cursor is malformed or belongs to a different search.',
+      recovery:
+        'Pass the previous next_cursor with the same search filters or omit cursor to restart.',
+      thrownBy: 'service',
+    },
+  ],
   handler(input, ctx) {
     return searchVotes(input, ctx.signal);
   },

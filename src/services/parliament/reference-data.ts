@@ -211,6 +211,14 @@ export const bundledReference = {
       example_source_url: 'https://dati.camera.it/ocd/attocamera.rdf/ac19_3189',
     },
     {
+      entity: 'bill',
+      chamber: 'camera',
+      key_pattern: '<legislature>:C.<number>-<suffix>',
+      uri_pattern: 'http://dati.camera.it/ocd/attocamera.rdf/ac<legislature>_<number>-<suffix>',
+      example: '12:C.1365-bis-b',
+      example_source_url: 'https://dati.camera.it/ocd/attocamera.rdf/ac12_1365-bis-b',
+    },
+    {
       entity: 'vote',
       chamber: 'senato',
       key_pattern: 'senato:<legislature>-<sitting>-<vote>',

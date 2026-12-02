@@ -3,6 +3,7 @@
  */
 
 import { tool } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatResult } from '../../../services/parliament/result-format.js';
 import { getVoteInput, getVoteOutput } from '../../../services/parliament/vote-schema.js';
 import { getVote } from '../../../services/parliament/votes.js';
@@ -14,6 +15,16 @@ export const getVoteTool = tool('itparl_get_vote', {
   annotations: { readOnlyHint: true },
   input: getVoteInput,
   output: getVoteOutput,
+  errors: [
+    {
+      reason: 'invalid_selector',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The vote key or official URL has an invalid form.',
+      recovery:
+        'Pass a key from itparl_search_votes or check the identifiers topic in itparl_list_reference.',
+      thrownBy: 'service',
+    },
+  ],
   handler(input, ctx) {
     return getVote(input.key, input.group_breakdown, ctx.signal);
   },

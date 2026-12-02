@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { searchQuestionsTool } from '@/mcp-server/tools/definitions/search-questions.tool.js';
 import {
   camera,
-  dc,
+  continuation,
   expectParity,
   installSparqlFixture,
   literal,
@@ -15,12 +15,176 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('binds only the Camera roots being hydrated at the cap and on continuation', async () => {
+  const ids = Array.from({ length: 103 }, (_, index) => `aic2_${1103 - index}_19`);
+  const act = (id: string) => `${camera}aic.rdf/${id}`;
+  const hydratedByQuery = new Map<string, string[]>();
+  installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('camera');
+    if (query.includes('SELECT DISTINCT ?act ?number')) {
+      expect(query).toContain('LIMIT 101');
+      const selected = query.includes(`STR(?act)<"${act('aic2_1004_19')}"`)
+        ? ids.slice(100)
+        : ids.slice(0, 101);
+      return selected.map((id) => ({
+        act: uri(act(id)),
+        number: literal(id),
+        kind: literal('INTERPELLANZA'),
+        term: uri(`${camera}legislatura.rdf/repubblica_19`),
+        day: literal('20261022'),
+      }));
+    }
+    const selection = /VALUES \?act \{ ([^}]+) \}/u.exec(query)?.[1];
+    expect(selection, query).toBeDefined();
+    const selected = (selection ?? '').split(' ');
+    const projection = /SELECT DISTINCT (.+?) FROM/u.exec(query)?.[1] ?? '';
+    hydratedByQuery.set(projection, [...(hydratedByQuery.get(projection) ?? []), ...selected]);
+    if (projection === '?act ?title ?done ?relation ?reference ?creator') {
+      expect(query).toContain(
+        '{ ?act dc:title ?title } UNION { ?act ocd:concluso ?done } UNION { ?act dc:relation ?relation } UNION { ?act dcterms:isReferencedBy ?reference } UNION { ?act dc:creator ?creator }',
+      );
+      return ids
+        .filter((id) => selected.includes(`<${act(id)}>`))
+        .map((id) => ({ act: uri(act(id)), title: literal(`Titolo ${id}`) }));
+    }
+    if (projection === '?act ?p ?person ?first ?last') {
+      expect(query).toContain('VALUES ?p { ocd:primo_firmatario ocd:altro_firmatario }');
+      return [];
+    }
+    expect(projection).toBe('?act ?office ?name');
+    return [];
+  });
+  const input = { chamber: 'camera', legislature: 19, limit: 100 } as const;
+  const first = expectParity(await runToolContract(searchQuestionsTool, input));
+  const next = expectParity(
+    await runToolContract(searchQuestionsTool, { ...input, cursor: continuation(first) }),
+  );
+  for (const [page, expected] of [
+    [first, ids.slice(0, 100)],
+    [next, ids.slice(100)],
+  ] as const) {
+    expect(
+      searchQuestionsTool.output.parse(page).items.map(({ key, title }) => [key, title]),
+    ).toEqual(expected.map((id) => [`camera:${id}`, `Titolo ${id}`]));
+  }
+  expect(hydratedByQuery.size).toBe(3);
+  for (const selected of hydratedByQuery.values()) {
+    expect(selected).toEqual(ids.map((id) => `<${act(id)}>`));
+  }
+  expect(next.next_cursor).toBeNull();
+});
+
+it('reports incomplete Camera details when the publisher row ceiling is reached', async () => {
+  const act = uri(`${camera}aic.rdf/aic2_01555_19`);
+  installSparqlFixture((query) => {
+    if (query.includes('SELECT DISTINCT ?act ?number'))
+      return [
+        {
+          act,
+          number: literal('2/01555'),
+          kind: literal('INTERPELLANZA'),
+          term: uri(`${camera}legislatura.rdf/repubblica_19`),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?act ?p ?person'))
+      return Array.from({ length: 10_000 }, (_, id) => ({
+        act,
+        p: uri(`${camera}altro_firmatario`),
+        person: uri(`${camera}deputato.rdf/d${id}_19`),
+      }));
+    return [];
+  });
+  const result = await runToolContract(searchQuestionsTool, { chamber: 'camera', legislature: 19 });
+  expect(result.structuredContent).toMatchObject({
+    error: { data: { reason: 'upstream_invalid_response' } },
+  });
+  expect(resultText(result)).toContain('10,000-row ceiling');
+});
+
+it('hydrates a full Senate page and continues through the equal-date tail', async () => {
+  const ids = Array.from({ length: 103 }, (_, index) => String(193103 - index));
+  const act = (id: string) => `${senate}sindacatoispettivo/${id}`;
+  const link = 'https://www.senato.it/atto';
+  const hydrated = new Set<string>();
+  installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    if (query.includes('SELECT DISTINCT ?act ?number')) {
+      expect(query).toContain('LIMIT 101');
+      const selected = query.includes(`STR(?act)<"${act('193004')}"`)
+        ? ids.slice(100)
+        : ids.slice(0, 101);
+      return selected.map((id) => ({
+        act: uri(act(id)),
+        number: literal(`4-${id}`),
+        kind: literal('Interrogazione'),
+        term: literal('19'),
+        day: literal('2026-09-09'),
+      }));
+    }
+    const params = new URLSearchParams({ query, format: 'application/sparql-results+json' });
+    if (Buffer.byteLength(`https://dati.senato.it/sparql?${params}`) > 1900)
+      return new Response('', { status: 414 });
+    return ids
+      .filter((id) => query.includes(`<${act(id)}>`))
+      .flatMap<Record<string, ReturnType<typeof uri>>>((id) => {
+        if (query.includes('SELECT DISTINCT ?act ?sig')) {
+          const prefix = `${senate}iniziativa/INIZ-SINDISP-${id}-`;
+          return [
+            {
+              act: uri(act(id)),
+              sig: uri(`${prefix}1`),
+              person: uri(`${senate}senatore/4512`),
+              name: literal('Ada Rossi'),
+            },
+            {
+              act: uri(act(id)),
+              sig: uri(`${prefix}2`),
+              person: uri(`${senate}senatore/4522`),
+              name: literal('Luca Bianchi'),
+            },
+          ];
+        }
+        hydrated.add(id);
+        return [
+          {
+            act: uri(act(id)),
+            p: uri('http://www.w3.org/2000/01/rdf-schema#label'),
+            value: literal(`Titolo ${id}`),
+          },
+          { act: uri(act(id)), p: uri(`${senate}osr/URLTesto`), value: uri(link) },
+        ];
+      });
+  });
+  const input = { chamber: 'senato', legislature: 19, limit: 100 } as const;
+  const first = expectParity(await runToolContract(searchQuestionsTool, input));
+  expect(hydrated).toEqual(new Set(ids.slice(0, 100)));
+  const next = expectParity(
+    await runToolContract(searchQuestionsTool, { ...input, cursor: continuation(first) }),
+  );
+  for (const [page, expected] of [
+    [first, ids.slice(0, 100)],
+    [next, ids.slice(100)],
+  ] as const) {
+    const output = searchQuestionsTool.output.parse(page);
+    expect(output.items.map((item) => item.key)).toEqual(expected.map((id) => `senato:${id}`));
+    expect(output.items.every((item) => item.co_signer_count === 1)).toBe(true);
+    expect(output.items.at(-1)).toMatchObject({
+      title: `Titolo ${expected.at(-1)}`,
+      first_signatory: { name: 'Ada Rossi', member_id: 'senato:4512' },
+      texts: [{ url: link }],
+    });
+    expect(output.sources.map(({ chamber }) => chamber)).toEqual(['senato']);
+  }
+  expect(next.next_cursor).toBeNull();
+});
+
 it('finds acts by a co-signer, returns the first signer, and continues past an equal date', async () => {
   const recent = `${camera}aic.rdf/aic2_00998_19`;
   const older = `${camera}aic.rdf/aic2_00997_19`;
   const date = '20261022';
   const type = 'INTERPELLANZA';
   const link = 'https://aic.camera.it/aic/scheda.html?numero=2-00998&ramo=C';
+  const reference = 'https://aic.camera.it/aic/testo.html?numero=2-00998&ramo=C';
   const root = (id: string, suffix: string) => ({
     act: uri(id),
     day: literal(date),
@@ -28,8 +192,6 @@ it('finds acts by a co-signer, returns the first signer, and continues past an e
     kind: literal(type),
     term: uri(`${camera}legislatura.rdf/repubblica_19`),
   });
-  const records = (ids: string[], predicate: string, value: ReturnType<typeof uri>) =>
-    ids.map((id) => ({ act: uri(id), p: uri(predicate), value }));
   const requests = installSparqlFixture((query, chamber) => {
     expect(chamber).toBe('camera');
     if (query.includes('SELECT DISTINCT ?act ?number')) {
@@ -41,13 +203,18 @@ it('finds acts by a co-signer, returns the first signer, and continues past an e
       return [root(recent, '00998'), root(older, '00997')];
     }
     const ids = [recent, older].filter((id) => query.includes(`<${id}>`));
-    if (query.includes('SELECT DISTINCT ?act ?p ?value'))
-      return [
-        ...records(ids, `${dc}title`, literal('Trasporto pubblico locale')),
-        ...records(ids, `${dc}relation`, uri(link)),
-        ...records(ids, `${dc}creator`, literal('Ada Rossi (Gruppo misto)')),
-        ...records(ids, `${camera}concluso`, literal('0')),
-      ];
+    if (query.includes('SELECT DISTINCT ?act ?title ?done ?relation ?reference ?creator'))
+      return ids.flatMap((id) => {
+        const act = uri(id);
+        return [
+          { act, title: literal('Trasporto pubblico locale') },
+          { act, relation: uri(link) },
+          { act, reference: uri(link) },
+          { act, reference: uri(reference) },
+          { act, creator: literal('Ada Rossi (Gruppo misto)') },
+          { act, done: literal('0') },
+        ];
+      });
     if (query.includes('SELECT DISTINCT ?act ?p ?person'))
       return ids.flatMap((id) => [
         {
@@ -94,7 +261,7 @@ it('finds acts by a co-signer, returns the first signer, and continues past an e
         concluded: false,
         title: 'Trasporto pubblico locale',
         addressees: [{ key: 'camera:og19_1', name: 'Ministero dei trasporti' }],
-        texts: [{ url: link }],
+        texts: [{ url: link }, { url: reference }],
       },
     ],
     next_cursor: expect.any(String),

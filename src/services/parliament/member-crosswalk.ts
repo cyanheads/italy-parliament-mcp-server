@@ -2,16 +2,17 @@
 
 import { type MemberId, parseMemberId } from './identifiers.js';
 import type { Notice } from './pagination.js';
+import { referencePrefixes } from './reference-data.js';
 import { type Chamber, select } from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 
 export const cameraGraph = 'http://dati.camera.it/ocd/';
-const memberPrefixes = `PREFIX ocd:<${cameraGraph}> PREFIX osr:<http://dati.senato.it/osr/> PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX owl:<http://www.w3.org/2002/07/owl#> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX dcterms:<http://purl.org/dc/terms/> PREFIX bio:<http://purl.org/vocab/bio/0.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>`;
 export const cameraDeputy =
-  '?person ocd:rif_mandatoCamera ?mandate . ?deputy a ocd:deputato; ocd:rif_mandatoCamera ?mandate; ocd:rif_leg ?term .';
+  '?person a foaf:Person; ocd:rif_mandatoCamera ?mandate . ?deputy a ocd:deputato; ocd:rif_mandatoCamera ?mandate; ocd:rif_leg ?term .';
 export const senateMandate =
   '?person osr:mandato ?mandate . ?mandate osr:legislatura ?term . FILTER(STRSTARTS(STR(?mandate), "http://dati.senato.it/mandato/S_"))';
 const memberTtlMs = 6 * 60 * 60 * 1000;
+const memberBatchSize = 12;
 
 /** Both IDs are normalized with the same selector parser used at the public boundary. */
 export interface MemberIds {
@@ -29,6 +30,10 @@ export async function memberRows(
   signal: AbortSignal,
   ttlMs = memberTtlMs,
 ) {
+  const memberPrefixes = referencePrefixes
+    .filter(({ prefix }) => query.includes(`${prefix}:`))
+    .map(({ prefix, namespace }) => `PREFIX ${prefix}: <${namespace}>`)
+    .join('\n');
   return (await select(chamber, `${memberPrefixes} ${query}`, signal, { ttlMs })).rows;
 }
 
@@ -40,6 +45,15 @@ export function memberValues(ids: readonly MemberId[]): string {
 /** Restrict a Senate query to normalized member IRIs without VALUES. */
 export function senateMembers(ids: readonly MemberId[]): string {
   return `FILTER(?person IN (${ids.map(({ uri }) => `<${uri}>`).join(', ')}))`;
+}
+
+/** Bound the identity sets sent in Senate GET queries. */
+export function memberBatches(ids: readonly MemberId[]): MemberId[][] {
+  const batches: MemberId[][] = [];
+  for (let start = 0; start < ids.length; start += memberBatchSize) {
+    batches.push(ids.slice(start, start + memberBatchSize));
+  }
+  return batches;
 }
 
 interface VerifiedLink {
@@ -84,11 +98,17 @@ async function verifySenators(
     ids.map(({ key }) => [key, { people: new Map<string, MemberId>(), notices: [] as Notice[] }]),
   );
   if (!ids.length) return links;
-  const rows = await memberRows(
-    'senato',
-    `SELECT DISTINCT ?person ?mandate ?target WHERE { ${crosswalkPattern} ${senateMembers(ids)} }`,
-    signal,
-  );
+  const rows = (
+    await Promise.all(
+      memberBatches(ids).map((batch) =>
+        memberRows(
+          'senato',
+          `SELECT DISTINCT ?person ?mandate ?target WHERE { ${crosswalkPattern} ${senateMembers(batch)} }`,
+          signal,
+        ),
+      ),
+    )
+  ).flat();
   const targets = new Map<string, string>();
   for (const row of rows) {
     const target = row.target?.value;
@@ -182,12 +202,14 @@ export async function senateCounterparts(
   signal: AbortSignal,
 ): Promise<Map<string, Counterpart>> {
   if (!ids.length) return new Map();
-  const targets = ids.flatMap(({ id }) =>
-    ['http', 'https'].map((scheme) => `${scheme}://dati.camera.it/ocd/deputato.rdf/d${id}_`),
-  );
+  const targetPattern = `^https?://dati[.]camera[.]it/ocd/deputato[.]rdf/d(${ids.map(({ id }) => id).join('|')})_`;
   const candidates = await memberRows(
     'senato',
-    `SELECT DISTINCT ?person ?target WHERE { ${crosswalkPattern} FILTER(${targets.map((target) => `STRSTARTS(STR(?target), ${rdfLiteral(target)})`).join(' || ')}) }`,
+    `SELECT DISTINCT ?person ?target WHERE {
+      ?person osr:mandato ?mandate . ?mandate owl:sameAs ?target .
+      FILTER(STRSTARTS(STR(?mandate), ${rdfLiteral(cameraMandatePrefix)}))
+      FILTER(REGEX(STR(?target), ${rdfLiteral(targetPattern)}))
+    }`,
     signal,
   );
   const byCamera = new Map<string, Map<string, MemberId>>();

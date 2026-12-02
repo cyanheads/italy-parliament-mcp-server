@@ -20,6 +20,10 @@
     "mcp",
     "mcp-server",
     "model-context-protocol",
+    "ai-agents",
+    "ai-tools",
+    "typescript",
+    "cyanheads",
     "stdio",
     "streamable-http"
   ]

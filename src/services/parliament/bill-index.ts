@@ -25,7 +25,13 @@ import {
   searchCameraBills,
 } from './camera-bills.js';
 import { readChambers } from './federation.js';
-import { type Legislature, legislatureSchema, parseBillKey, parseMemberId } from './identifiers.js';
+import {
+  cameraBillNumberPattern,
+  type Legislature,
+  legislatureSchema,
+  parseBillKey,
+  parseMemberId,
+} from './identifiers.js';
 import { type MemberIds, resolveMemberIds } from './member-crosswalk.js';
 import { applyLimit, decodeCursor, encodeCursor, type Notice } from './pagination.js';
 import { currentLegislature } from './reference.js';
@@ -47,6 +53,7 @@ const afterSchema = z.strictObject({
   legislature: legislatureSchema,
   order: z.tuple([z.union([z.literal(''), z.iso.date()]), z.string()]),
 });
+const cameraCursorNumber = new RegExp(`^${cameraBillNumberPattern}$`, 'u');
 
 export interface BillIdentity {
   iter_id?: string;
@@ -119,7 +126,13 @@ function cursorStart(cursor: string, filters: BillFilters, selectedTerm: Legisla
       if (term === undefined || state.legislature !== term) return false;
       const prefix = modernTerm(term) ? senateIterPrefix : `${cameraActPrefix}${term}_`;
       const key = state.order[1];
-      return key.startsWith(prefix) && /^\d+(?:-[A-Za-z0-9]+)*$/u.test(key.slice(prefix.length));
+      const number = key.slice(prefix.length);
+      return (
+        key.startsWith(prefix) &&
+        (modernTerm(term)
+          ? /^\d+(?:-[A-Za-z0-9]+)*$/u.test(number)
+          : cameraCursorNumber.test(number))
+      );
     }),
   );
 }

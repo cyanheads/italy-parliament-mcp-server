@@ -11,7 +11,7 @@ import {
   invalidVoteData,
   isoDate,
   kindFlags,
-  kindLabels,
+  kindLabelPattern,
   positionFromRow,
   selectedMemberPositions,
   voteSelect,
@@ -32,27 +32,24 @@ const tallyProperties = {
   against: 'contrari',
   abstained: 'astenuti',
 } as const;
-const detailProperties = {
-  camera: [
-    'dc:title',
-    'dc:description',
-    'dc:date',
-    'ocd:rif_seduta',
-    'ocd:rif_assemblea',
-    'ocd:presiedutaDa',
-    'ocd:approvato',
-    ...Object.values(kindFlags).map((field) => `ocd:${field}`),
-    ...Object.values(tallyProperties).map((field) => `ocd:${field}`),
-  ],
-  senato: [
-    'rdfs:label',
-    'osr:seduta',
-    'osr:numero',
-    'osr:esito',
-    'osr:presidente',
-    ...Object.values(tallyProperties).map((field) => `osr:${field}`),
-  ],
-};
+const cameraDetailProperties = [
+  'dc:title',
+  'dc:description',
+  'dc:date',
+  'ocd:rif_seduta',
+  'ocd:rif_assemblea',
+  'ocd:presiedutaDa',
+  'ocd:approvato',
+  ...Object.values(kindFlags).map((field) => `ocd:${field}`),
+  ...Object.values(tallyProperties).map((field) => `ocd:${field}`),
+];
+const senateDetailFields = [
+  'seduta',
+  'numero',
+  'esito',
+  'presidente',
+  ...Object.values(tallyProperties),
+];
 
 type MemberPosition = NonNullable<ReturnType<typeof positionFromRow>>;
 type VoteWithPosition = VoteRow & Partial<MemberPosition>;
@@ -119,7 +116,7 @@ function normalizeVote(
   const kinds = voteKinds.filter((kind) =>
     camera
       ? existsFlag(values.get(`${ocd}${kindFlags[kind]}`))
-      : new RegExp(kindLabels[kind], 'iu').test(label ?? ''),
+      : new RegExp(kindLabelPattern([kind]), 'iu').test(label ?? ''),
   );
   const matchingLinks = new Set<string>();
   for (const link of links) {
@@ -172,25 +169,77 @@ function normalizeVote(
   };
 }
 
-function details(chamber: Chamber, votes: readonly VoteKey[], signal: AbortSignal) {
-  const camera = chamber === 'camera';
-  const sittingPredicate = camera ? 'ocd:rif_seduta' : 'osr:seduta';
-  return voteSelect(
-    chamber,
-    'DISTINCT ?v ?property ?value ?sittingType ?sittingNumber ?sittingDate',
-    `
-    ?v a ${camera ? 'ocd:votazione' : 'osr:Votazione'} .
-    ${voteSet(votes)}
-    OPTIONAL {
-      ?v ?property ?value . FILTER(?property IN (${detailProperties[chamber].join(', ')}))
-      OPTIONAL {
-        FILTER(?property = ${sittingPredicate})
-        OPTIONAL { ?value a ?sittingType }
-        OPTIONAL { ?value ${camera ? 'dc:identifier' : 'osr:numero'} ?sittingNumber }
-        OPTIONAL { ?value ${camera ? 'dc:date' : 'osr:dataSeduta'} ?sittingDate }
+async function details(chamber: Chamber, votes: readonly VoteKey[], signal: AbortSignal) {
+  if (chamber === 'senato') {
+    const { rows } = await voteSelect(
+      chamber,
+      `DISTINCT ?v ?label ${senateDetailFields.map((field) => `?${field}`).join(' ')} ?sittingType ?sittingNumber ?sittingDate`,
+      `?v a osr:Votazione . ${voteSet(votes)}
+      OPTIONAL { ?v rdfs:label ?label }
+      ${senateDetailFields
+        .filter((field) => field !== 'seduta')
+        .map((field) => `OPTIONAL { ?v osr:${field} ?${field} }`)
+        .join(' ')}
+      OPTIONAL { ?v osr:seduta ?seduta .
+        OPTIONAL { ?seduta a ?sittingType }
+        OPTIONAL { ?seduta osr:numero ?sittingNumber }
+        OPTIONAL { ?seduta osr:dataSeduta ?sittingDate }
+      }`,
+      signal,
+    );
+    return rows.flatMap((row) => {
+      const { v, label } = row;
+      if (!v) throw invalidVoteData(chamber);
+      const fields: Binding[] = [{ v }];
+      if (label) fields.push({ v, property: { type: 'uri', value: `${rdfs}label` }, value: label });
+      for (const field of senateDetailFields) {
+        const value = row[field];
+        if (value)
+          fields.push({
+            v,
+            property: { type: 'uri', value: `${osr}${field}` },
+            value,
+            ...(field === 'seduta' && {
+              ...(row.sittingType && { sittingType: row.sittingType }),
+              ...(row.sittingNumber && { sittingNumber: row.sittingNumber }),
+              ...(row.sittingDate && { sittingDate: row.sittingDate }),
+            }),
+          });
       }
+      return fields;
+    });
+  }
+  const { rows } = await voteSelect(
+    'camera',
+    'DISTINCT ?v ?property ?value',
+    `
+    ${voteSet(votes)}
+    ?v a ocd:votazione .
+    OPTIONAL {
+      VALUES ?property { ${cameraDetailProperties.join(' ')} }
+      ?v ?property ?value .
     }`,
     signal,
+  );
+  const sittingProperty = `${ocd}rif_seduta`;
+  const sittings = new Set(
+    rows.flatMap(({ property, value }) =>
+      property?.value === sittingProperty && value?.type === 'uri' ? [value.value] : [],
+    ),
+  );
+  if (!sittings.size) return rows;
+  const sittingRows = await voteSelect(
+    'camera',
+    'DISTINCT ?value ?sittingType ?sittingNumber ?sittingDate',
+    `VALUES ?value { ${[...sittings].map((iri) => `<${iri}>`).join(' ')} }
+      OPTIONAL { ?value a ?sittingType }
+      OPTIONAL { ?value dc:identifier ?sittingNumber }
+      OPTIONAL { ?value dc:date ?sittingDate }`,
+    signal,
+  );
+  const bySitting = new Map(sittingRows.rows.map((row) => [row.value?.value, row]));
+  return rows.map((row) =>
+    row.property?.value === sittingProperty ? { ...bySitting.get(row.value?.value), ...row } : row,
   );
 }
 
@@ -215,7 +264,7 @@ export async function hydrateVotes(
   signal: AbortSignal,
 ): Promise<HydratedVote[]> {
   const results: HydratedVote[] = [];
-  const size = chamber === 'camera' ? 100 : 35;
+  const size = chamber === 'camera' ? 100 : 12;
   for (let start = 0; start < votes.length; start += size) {
     const batch = votes.slice(start, start + size);
     const requested = new Set(batch.map(({ uri }) => uri));
@@ -231,7 +280,7 @@ export async function hydrateVotes(
         ? selectedMemberPositions(chamber, batch, member, batch[0].legislature, signal)
         : undefined,
     ]);
-    const values = byVote(chamber, requested, metadata.rows);
+    const values = byVote(chamber, requested, metadata);
     const links = byVote(chamber, requested, bills.rows);
     const ballots = byVote(chamber, requested, positions?.rows ?? []);
     for (const vote of batch) {

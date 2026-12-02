@@ -14,6 +14,7 @@ import {
   cameraCounterparts,
   cameraDeputy,
   cameraGraph,
+  memberBatches,
   memberRows,
   memberValues,
   senateCounterparts,
@@ -96,6 +97,7 @@ const coverageSchema = z.strictObject({
     'upstream_unavailable',
     'upstream_timeout',
     'upstream_invalid_response',
+    'upstream_response_too_large',
   ]),
 });
 const cursorSchema = z.strictObject({
@@ -136,6 +138,15 @@ function invalidResponse(chamber: Chamber) {
     chamber,
     reason: 'upstream_invalid_response',
   });
+}
+
+function upstreamFailure(error: unknown) {
+  if (!(error instanceof McpError)) return;
+  return coverageSchema.safeParse({
+    code: 'partial_source_coverage',
+    chamber: error.data?.chamber,
+    reason: error.data?.reason,
+  }).data;
 }
 
 /** Check requested terms against the published legislature reference. */
@@ -275,27 +286,23 @@ async function hydrate(
 ) {
   const camera = items.filter(({ id }) => id.chamber === 'camera').map(({ id }) => id);
   const senate = items.filter(({ id }) => id.chamber === 'senato').map(({ id }) => id);
-  const chunks = (ids: MemberId[]) =>
-    Array.from({ length: Math.ceil(ids.length / batchSize) }, (_, index) =>
-      ids.slice(index * batchSize, (index + 1) * batchSize),
-    );
   const allSources = chambers.length === 2;
   const [senateLinks, cameraLinks] = allSources
     ? await Promise.all([
-        Promise.all(chunks(camera).map((ids) => senateCounterparts(ids, signal))),
-        Promise.all(chunks(senate).map((ids) => cameraCounterparts(ids, signal))),
+        Promise.all(memberBatches(camera).map((ids) => senateCounterparts(ids, signal))),
+        cameraCounterparts(senate, signal),
       ])
-    : [[], []];
-  const links = new Map([...senateLinks, ...cameraLinks].flatMap((result) => [...result]));
+    : [[], undefined];
+  const links = new Map([...senateLinks.flatMap((result) => [...result]), ...(cameraLinks ?? [])]);
   const alternates = [...links.values()].flatMap(({ alternate }) => (alternate ? [alternate] : []));
   const profiles = new Map<string, MemberProfile>(
     (
       await Promise.all([
-        ...chunks([...camera, ...alternates.filter((id) => id.chamber === 'camera')]).map((ids) =>
-          memberProfiles('camera', ids, false, signal),
+        ...memberBatches([...camera, ...alternates.filter((id) => id.chamber === 'camera')]).map(
+          (ids) => memberProfiles('camera', ids, false, signal),
         ),
-        ...chunks([...senate, ...alternates.filter((id) => id.chamber === 'senato')]).map((ids) =>
-          memberProfiles('senato', ids, false, signal),
+        ...memberBatches([...senate, ...alternates.filter((id) => id.chamber === 'senato')]).map(
+          (ids) => memberProfiles('senato', ids, false, signal),
         ),
       ])
     ).flatMap((result) => [...result]),
@@ -421,13 +428,27 @@ async function scan(
       },
     ).data;
   const covered = coverage ? sources : allChambers;
-  const { results, notices } = await hydrate(
-    matches,
-    covered,
-    state.currentTerm,
-    state.today,
-    signal,
-  );
+  let hydrated: Awaited<ReturnType<typeof hydrate>>;
+  try {
+    hydrated = await hydrate(matches, covered, state.currentTerm, state.today, signal);
+  } catch (error) {
+    const failure = upstreamFailure(error);
+    if (
+      signal.aborted ||
+      requested.length !== 1 ||
+      coverage ||
+      !failure ||
+      failure.chamber === requested[0]
+    )
+      throw error;
+    hydrated = await hydrate(matches, requested, state.currentTerm, state.today, signal);
+    hydrated.notices.push({
+      code: 'incomplete_member_crosswalk',
+      message: `The ${failure.chamber} source could not verify alternate identities and cross-chamber history (${failure.reason}). The results show the ${requested[0]} records.`,
+      reference_topic: 'identifiers',
+    });
+  }
+  const { results, notices } = hydrated;
   return {
     results,
     notices,
@@ -524,13 +545,7 @@ export async function searchMembers(
   try {
     page = await scan(allowed, predicate, limit_applied, state, allowPartial, signal);
   } catch (error) {
-    const failure =
-      error instanceof McpError &&
-      coverageSchema.safeParse({
-        code: 'partial_source_coverage',
-        chamber: error.data?.chamber,
-        reason: error.data?.reason,
-      }).data;
+    const failure = upstreamFailure(error);
     if (!allowPartial || !failure || signal.aborted) throw error;
     page = await scan(
       allowed.filter((source) => source !== failure.chamber),

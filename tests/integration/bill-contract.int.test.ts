@@ -2,6 +2,7 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getBillTool } from '@/mcp-server/tools/definitions/get-bill.tool.js';
+import { listReferenceTool } from '@/mcp-server/tools/definitions/list-reference.tool.js';
 import { searchBillsTool } from '@/mcp-server/tools/definitions/search-bills.tool.js';
 import {
   camera,
@@ -47,10 +48,144 @@ const phaseBindings = [
 afterEach(() => vi.unstubAllGlobals());
 
 describe('itparl_search_bills', () => {
+  it('reports an oversized curated response with recovery on both response surfaces', async () => {
+    const requests = installSparqlFixture(() =>
+      Response.json({}, { headers: { 'content-length': '16777217' } }),
+    );
+    const result = await runToolContract(searchBillsTool, { origin: 'senato', legislature: 19 });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          data: {
+            reason: 'upstream_response_too_large',
+            chamber: 'senato',
+            recovery: { hint: expect.stringContaining('smaller limit') },
+          },
+        },
+      },
+    });
+    expect(resultText(result)).toContain('smaller limit');
+    expect(requests).toHaveLength(1);
+  });
+
+  it('matches both words on a published phase title without the full-text extension', async () => {
+    const other = `${senate}iterDdl/70002`;
+    const candidates = Array.from({ length: 500 }, (_, i) => ({
+      root: uri(`${senate}iterDdl/${80000 - i}`),
+      date: literal('2022-04-02'),
+    }));
+    const requests = installSparqlFixture((query) => {
+      if (query.includes('bif:contains')) return new Response(null, { status: 403 });
+      if (query.includes('?root ?title')) {
+        if (query.includes('OFFSET 0'))
+          return Array.from({ length: 1000 }, (_, i) => ({
+            root: uri(`${senate}iterDdl/${69000 - i}`),
+            title: literal(`Disegno di legge ${i}`),
+          }));
+        return [
+          { root: uri(other), title: literal('Intelligenza naturale') },
+          { root: uri(other), title: literal('Illuminazione artificiale') },
+          { root: uri(iter), title: literal("Disposizioni sull'intelligenza artificiale") },
+        ];
+      }
+      if (query.includes('AS ?date')) {
+        if (!query.includes('79501')) return candidates;
+        return [
+          { root: uri(other), date: literal('2022-04-01') },
+          { root: uri(iter), date: literal('2022-03-31') },
+        ];
+      }
+      if (query.includes('?orderRead ?key ?title')) return phaseBindings;
+      throw Error(`Unexpected query ${query}`);
+    });
+    expect(
+      expectParity(
+        await runToolContract(searchBillsTool, {
+          legislature: 18,
+          query: 'intelligenza artificiale',
+          limit: 1,
+        }),
+      ),
+    ).toMatchObject({ items: [{ iter_id: iter }], next_cursor: null });
+    expect(requests.some(({ query }) => query.includes('OFFSET 1000'))).toBe(true);
+    expect(requests.some(({ query }) => query.includes('79501'))).toBe(true);
+  });
+
+  it('rejects punctuation-only searches before requesting phase titles', async () => {
+    const requests = installSparqlFixture(() => {
+      throw Error('Invalid search should not query the publisher');
+    });
+    const result = await runToolContract(searchBillsTool, { legislature: 19, query: '?!' });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_selector', field: 'query' } } },
+    });
+    expect(resultText(result)).toContain('The search text needs a word or number.');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('returns 100 hydrated iters and resumes at the next distinct iter', async () => {
+    const records = Array.from({ length: 101 }, (_, i) => {
+      const id = 80000 - i;
+      return {
+        root: uri(`${senate}iterDdl/${id}`),
+        phase: uri(`${senate}ddl/${id}`),
+        key: literal(`S.${id}`),
+        orderRead: literal('1'),
+        title: literal(`Disegno di legge ${id}`),
+        presented: literal('2026-09-10'),
+      };
+    });
+    installSparqlFixture((query) => {
+      if (query.includes('AS ?date')) {
+        return (query.includes('79901') ? records.slice(-1) : records).map(
+          ({ root, presented }) => ({
+            root,
+            date: presented,
+          }),
+        );
+      }
+      if (query.includes('?orderRead ?key ?title')) {
+        if (query.includes('FILTER(STR(?root) IN') && query.includes('80000'))
+          return new Response(null, { status: 403 });
+        return records.filter(({ root }) => query.includes(`iter:${root.value.split('/').at(-1)}`));
+      }
+      throw Error(`Unexpected query ${query}`);
+    });
+    const input = { origin: 'senato', legislature: 19, limit: 100 } as const;
+    const data = expectParity(await runToolContract(searchBillsTool, input));
+    expect(data.items).toHaveLength(100);
+    expect(data.items).toEqual(
+      records.slice(0, 100).map(({ root }) =>
+        expect.objectContaining({
+          iter_id: root.value,
+        }),
+      ),
+    );
+    expect(
+      expectParity(
+        await runToolContract(searchBillsTool, {
+          ...input,
+          cursor: continuation(data),
+        }),
+      ),
+    ).toMatchObject({
+      items: [{ iter_id: `${senate}iterDdl/79900` }],
+      next_cursor: null,
+    });
+  });
+
   it('applies first-phase and latest-phase filters and hydrates only the emitted iter', async () => {
     const second = `${senate}iterDdl/60611`;
     const requests = installSparqlFixture((query, chamber) => {
       expect(chamber).toBe('senato');
+      if (query.includes('SELECT DISTINCT ?root ?title')) {
+        return [
+          { root: uri(iter), title: literal('Città e scuola') },
+          { root: uri(second), title: literal('Città e scuola') },
+        ];
+      }
       if (query.includes('AS ?date')) {
         if (query.includes(`STR(?root) < "${iter}"`)) return [];
         return [
@@ -94,12 +229,12 @@ describe('itparl_search_bills', () => {
         },
       ],
     });
-    expect(requests[0]?.query).toContain('?orderFirst = 1');
-    expect(requests[0]?.query).toContain('?orderLater > ?orderLatest');
-    expect(requests[0]?.query).toContain('osr:tipoIniziativa');
-    expect(requests[0]?.query).toContain('bif:contains');
-    expect(requests[0]?.query).toContain('"2026-11-01"');
-    expect(requests[1]?.query).not.toContain(second);
+    const selection = requests.find(({ query }) => query.includes('AS ?date'))?.query;
+    expect(selection).toContain('?orderFirst = 1');
+    expect(selection).toContain('?orderLater > ?orderLatest');
+    expect(selection).toContain('osr:tipoIniziativa');
+    expect(selection).toContain('"2026-11-01"');
+    expect(requests.at(-1)?.query).not.toContain('iter:60611');
     const next = await runToolContract(searchBillsTool, {
       ...input,
       cursor: continuation(data),
@@ -117,10 +252,27 @@ describe('itparl_search_bills', () => {
       expect(chamber).toBe('camera');
       if (query.includes('SELECT DISTINCT ?root ?date'))
         return [{ root, date: literal('1995-12-30') }];
-      if (query.includes('SELECT DISTINCT ?root ?title'))
+      if (query.includes('SELECT DISTINCT ?root ?title')) {
+        if (query.includes('FILTER NOT EXISTS')) return new Response(null, { status: 400 });
         return [
-          { root, title: literal('Norme scolastiche (S. 77)'), published: literal('19951230') },
+          {
+            root,
+            title: literal('Norme scolastiche (S. 77)'),
+            published: literal('19951230'),
+            event: uri(`${camera}statoIter.rdf/2`),
+            status: literal('Approvato'),
+            statusDate: literal('19951231'),
+          },
+          {
+            root,
+            title: literal('Norme scolastiche (S. 77)'),
+            published: literal('19951230'),
+            event: uri(`${camera}statoIter.rdf/1`),
+            status: literal('Presentato'),
+            statusDate: literal('19951230'),
+          },
         ];
+      }
       throw Error(`Unexpected query ${query}`);
     });
     expect(
@@ -140,11 +292,153 @@ describe('itparl_search_bills', () => {
           title: 'Norme scolastiche (S. 77)',
           phase_keys: ['12:C.123'],
           presented_on: '1995-12-30',
+          status: 'Approvato',
+          status_on: '1995-12-31',
         },
       ],
       notices: expect.arrayContaining([expect.objectContaining({ code: 'legislature_coverage' })]),
     });
     expect(requests[0]?.query).toContain('LIMIT 101');
+  });
+
+  it('returns the canonical phase for a bill joining several numbered proposals', async () => {
+    const joined = `${senate}iterDdl/60173`;
+    installSparqlFixture((query) => {
+      if (query.includes('AS ?date')) return [{ root: uri(joined), date: literal('2026-09-01') }];
+      if (query.includes('?orderRead ?key ?title'))
+        return [
+          {
+            root: uri(joined),
+            phase: uri(`${senate}ddl/60173`),
+            key: literal('S.427-731-888-891-B'),
+            orderRead: literal('1'),
+            title: literal('Proposte riunite'),
+          },
+        ];
+      throw Error(`Unexpected query ${query}`);
+    });
+    expect(
+      expectParity(await runToolContract(searchBillsTool, { legislature: 19, origin: 'senato' })),
+    ).toMatchObject({ items: [{ phase_keys: ['19:S.427-731-888-891-B'] }] });
+  });
+});
+
+describe('historical Camera proposal identifiers', () => {
+  it.each([
+    [{ date_from: '1996-04-18' }, '>='],
+    [{ date_to: '1996-04-18' }, '<='],
+    [{ date_from: '1996-04-18', date_to: '1996-04-18' }, '='],
+  ] as const)('applies inclusive historical presentation dates %o', async (dates, operator) => {
+    const root = uri(`${camera}attocamera.rdf/ac12_3980`);
+    installSparqlFixture((query, chamber) => {
+      expect(chamber).toBe('camera');
+      if (query.includes('SELECT DISTINCT ?root ?date')) {
+        const predicate = `STR(?published) ${operator} "19960418"`;
+        if (!query.includes(predicate)) return [];
+        return [{ root, date: literal('1996-04-18') }];
+      }
+      if (query.includes('SELECT DISTINCT ?root ?title')) {
+        return [
+          {
+            root,
+            title: literal('Interventi urgenti a favore del settore portuale e marittimo'),
+            published: literal('19960418'),
+          },
+        ];
+      }
+      throw Error(`Unexpected query ${query}`);
+    });
+    expect(
+      expectParity(
+        await runToolContract(searchBillsTool, {
+          legislature: 12,
+          limit: 2,
+          ...dates,
+        }),
+      ),
+    ).toMatchObject({
+      items: [{ phase_keys: ['12:C.3980'], presented_on: '1996-04-18' }],
+      next_cursor: null,
+    });
+  });
+
+  it('pages proposals and resolves a printed suffix without including commission reports', async () => {
+    const report = uri(`${camera}attocamera.rdf/ac12_r_175827`);
+    const proposal = uri(`${camera}attocamera.rdf/ac12_3982`);
+    const suffixed = uri(`${camera}attocamera.rdf/ac12_1365-bis-b`);
+    const requests = installSparqlFixture((query, chamber) => {
+      expect(chamber).toBe('camera');
+      if (query.includes('SELECT DISTINCT ?root ?date')) {
+        if (!query.includes('REGEX(STR(?root)'))
+          return [{ root: report, date: literal('2009-02-04') }];
+        if (query.includes(`STR(?root) < "${proposal.value}"`))
+          return new Response('<html><title>Request Rejected</title></html>', {
+            headers: { 'content-type': 'text/plain' },
+          });
+        if (query.includes('FILTER(?date <=')) return [];
+        if (query.includes('OFFSET 2')) return [];
+        return [
+          { root: proposal, date: literal('1996-05-04') },
+          { root: suffixed, date: literal('1995-02-08') },
+        ];
+      }
+      if (query.includes('SELECT DISTINCT ?root ?title')) {
+        if (query.includes(suffixed.value))
+          return [
+            {
+              root: suffixed,
+              title: literal('Misure di razionalizzazione della finanza pubblica'),
+              number: literal('1365-bis-B'),
+            },
+          ];
+        if (query.includes(proposal.value))
+          return [
+            {
+              root: proposal,
+              title: literal('Adeguamento dei canoni per le stazioni di radioamatore'),
+            },
+          ];
+        return [];
+      }
+      if (query.includes('SELECT DISTINCT ?root')) return [];
+      throw Error(`Unexpected query ${query}`);
+    });
+    const input = { legislature: 12, limit: 1 };
+    const page = expectParity(await runToolContract(searchBillsTool, input));
+    expect(page.items).toMatchObject([{ phase_keys: ['12:C.3982'] }]);
+    const next = expectParity(
+      await runToolContract(searchBillsTool, {
+        ...input,
+        cursor: continuation(page),
+      }),
+    );
+    expect(next).toMatchObject({
+      items: [{ phase_keys: ['12:C.1365-bis-b'], records: [{ uri: suffixed.value }] }],
+      next_cursor: null,
+    });
+    const reference = expectParity(
+      await runToolContract(listReferenceTool, { topic: 'identifiers' }),
+    );
+    const source = suffixed.value.replace('http:', 'https:');
+    expect(reference.items).toContainEqual(
+      expect.objectContaining({
+        entity: 'bill',
+        chamber: 'camera',
+        example: '12:C.1365-bis-b',
+        example_source_url: source,
+      }),
+    );
+    for (const key of ['12:C.1365-bis-B', source]) {
+      expect(expectParity(await runToolContract(getBillTool, { key }))).toMatchObject({
+        found: true,
+        phases: [{ key: '12:C.1365-bis-b', number: '1365-bis-B', uri: suffixed.value }],
+        key_votes: [],
+      });
+    }
+    expect(requests.every(({ query }) => !query.includes(report.value))).toBe(true);
+    expect(requests.some(({ query }) => query.includes('STR(?published) <= "19960504"'))).toBe(
+      true,
+    );
   });
 });
 
@@ -152,26 +446,37 @@ describe('itparl_get_bill', () => {
   it('hydrates both phases, deduplicates nested texts, and pages amendment votes separately', async () => {
     const final = `${camera}votazione.rdf/vs19_801_002`;
     const amendment = `${camera}votazione.rdf/vs19_801_001`;
+    const fullPage = [
+      final,
+      amendment,
+      ...Array.from({ length: 99 }, (_, index) => `${camera}votazione.rdf/vs19_800_${999 - index}`),
+    ];
+    let expanded = false;
     const requests = installSparqlFixture((query, chamber) => {
       if (query.includes('AS ?orderDate')) {
         expect(query).toContain(chamber === 'senato' ? '2053' : '3189');
-        if (chamber === 'senato') return [];
+        if (chamber === 'senato')
+          return new URLSearchParams({ query }).toString().length > 1940
+            ? new Response(null, { status: 403 })
+            : [];
+        const after = fullPage.findIndex((key) => query.includes(`STR(?v) < "${key}"`));
         const votes = query.includes('ocd:votazioneFinale')
           ? [final]
-          : query.includes(`STR(?v) < "${final}"`)
-            ? [amendment]
-            : [final, amendment];
+          : expanded
+            ? fullPage.slice(after + 1)
+            : query.includes(`STR(?v) < "${final}"`)
+              ? [amendment]
+              : [final, amendment];
         return votes.map((vote) => ({ v: uri(vote), orderDate: literal('20261102') }));
       }
       if (query.includes('SELECT DISTINCT ?v ?property')) {
-        const v = uri(query.includes(final) ? final : amendment);
-        return [
-          {
-            v,
+        return fullPage
+          .filter((key) => query.includes(`<${key}>`))
+          .map((key) => ({
+            v: uri(key),
             property: uri(`${camera}votazioneFinale`),
-            value: literal(v.value === final ? '1' : '0'),
-          },
-        ];
+            value: literal(key === final ? '1' : '0'),
+          }));
       }
       if (query.includes('SELECT DISTINCT ?v ?linked')) return [];
       if (chamber === 'senato') {
@@ -202,8 +507,22 @@ describe('itparl_get_bill', () => {
             page: uri('https://www.camera.it/3189'),
           },
         ];
-      if (query.includes('SELECT DISTINCT ?root ?link'))
-        return [{ root: uri(house), link: uri(annex), label: literal('Testo A') }];
+      if (query.includes('SELECT DISTINCT ?root ?link')) {
+        if (query.includes('REGEX(STR(?link)'))
+          return new Response('<html><title>Request Rejected</title></html>', {
+            headers: { 'content-type': 'text/html' },
+          });
+        return [
+          { root: uri(house), link: uri(annex), label: literal('Testo A') },
+          { root: uri(house), link: uri('https://www.camera.it/information') },
+          {
+            root: uri(house),
+            link: uri('https://www.camera.it/version'),
+            version: uri(`${camera}versioneTestoAtto.rdf/1234`),
+            type: literal('html'),
+          },
+        ];
+      }
       if (query.includes('SELECT DISTINCT ?root ?status ?statusDate'))
         return [
           { root: uri(house), status: literal('Approvato'), statusDate: literal('20261102') },
@@ -248,7 +567,10 @@ describe('itparl_get_bill', () => {
           uri: house,
           title: 'Titolo Camera',
           stage: 'transmitted',
-          texts: [{ kind: 'pdf', label: 'Testo A', url: annex }],
+          texts: [
+            { kind: 'pdf', label: 'Testo A', url: annex },
+            { kind: 'html', url: 'https://www.camera.it/version' },
+          ],
           signatories: [{ name: 'Ada Rossi', first_signatory: true }],
           iter_states: [
             { status: 'Approvato', date: '2026-11-02' },
@@ -275,6 +597,25 @@ describe('itparl_get_bill', () => {
       key_votes: [{ key: 'camera:vs19_801_002', kinds: ['final'] }],
     });
     expect(requests.some(({ query }) => query.includes('STR(?key) = "C.3189"'))).toBe(true);
+    expanded = true;
+    const max = expectParity(await runToolContract(getBillTool, { ...input, limit: 100 }));
+    expect(max).toMatchObject({
+      all_votes: {
+        items: fullPage.slice(0, 100).map((key) => ({ key: `camera:${key.split('/').at(-1)}` })),
+        limit_applied: 100,
+      },
+    });
+    const maxNext = expectParity(
+      await runToolContract(getBillTool, {
+        ...input,
+        limit: 100,
+        cursor: continuation(max),
+      }),
+    );
+    expect(maxNext).toMatchObject({
+      all_votes: { items: [{ key: 'camera:vs19_800_901' }], next_cursor: null },
+      next_cursor: null,
+    });
   });
 
   it('reports typed recovery, rejects conflicting keys, and distinguishes missing records from publisher failure', async () => {

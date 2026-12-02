@@ -7,6 +7,9 @@ import { querySparqlTool } from '@/mcp-server/tools/definitions/query-sparql.too
 
 const mime = 'application/sparql-results+json';
 const query = 'SELECT ?value WHERE { ?item rdfs:label ?value }';
+vi.mock('@/services/parliament/upstream-fetch.js', () => ({
+  fetchUpstream: (url: URL, init: RequestInit) => fetch(url, init),
+}));
 const fetchFixture = vi.fn<typeof fetch>();
 
 function json(payload: unknown) {
@@ -237,6 +240,38 @@ describe('itparl_query_sparql', () => {
     expect(textSurface(failed)).toContain('limit');
     expect(fetchFixture).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['text/html', 'upstream_unavailable', 'Retry the selected chamber', '10'],
+    ['application/xml', 'upstream_invalid_response', 'valid SPARQL JSON', '10'],
+    [mime, 'upstream_response_too_large', 'smaller LIMIT', String(16 * 1024 * 1024 + 1)],
+  ])(
+    'classifies %s before reading the body when headers suffice',
+    async (contentType, reason, hint, length) => {
+      const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+        controller.enqueue(new TextEncoder().encode('private upstream body'));
+        controller.close();
+      });
+      const cancel = vi.fn();
+      const stream = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+      fetchFixture.mockResolvedValueOnce(
+        new Response(stream, {
+          headers: { 'content-type': contentType, 'content-length': length },
+        }),
+      );
+      const result = await runToolContract(querySparqlTool, { chamber: 'senato', query });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: { data: { reason, recovery: { hint: expect.stringContaining(hint) } } },
+        },
+      });
+      expect(textSurface(result)).toContain(hint);
+      expect(textSurface(result)).not.toContain('private upstream body');
+      expect(pull).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+  );
 
   it('publishes an exact zero total on both surfaces for a complete empty result', async () => {
     fetchFixture.mockResolvedValueOnce(

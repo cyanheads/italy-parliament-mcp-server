@@ -8,7 +8,7 @@ import { formatResult } from '../../../services/parliament/result-format.js';
 
 export const searchDebatesTool = tool('itparl_search_debates', {
   description:
-    'Find Camera plenary or committee discussions and Senate interventions by legislature, sitting date, bill, or speaker. Camera also supports discussion title and sitting keys and returns every identified speaker with published record links when available. The source graphs provide debate metadata.',
+    'Find Camera plenary or committee discussions and Senate interventions by legislature, sitting date, bill, or speaker. Title and sitting-key filters search Camera only. Camera results include all identified speakers in each matching discussion, with published record links when available.',
   annotations: { readOnlyHint: true },
   input: debateInput,
   output: debateOutput,
@@ -18,7 +18,7 @@ export const searchDebatesTool = tool('itparl_search_debates', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A filter is invalid or applies only to Camera discussions.',
       recovery:
-        'Check the date interval and use the identifiers and legislatures reference topics.',
+        'Check the date interval and the identifiers and legislatures reference topics. Select Camera when filtering by title or sitting key.',
       thrownBy: 'service',
     },
     {

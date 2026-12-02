@@ -1,4 +1,6 @@
 /** @fileoverview Senate legislative iter index and phase record queries. */
+
+import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   type BillBindings,
   type BillFilters,
@@ -8,8 +10,10 @@ import {
   billDate,
   billDetailCache,
   billPrefixes,
+  compareBillOrder,
   dateFilters,
   invalidBillData,
+  osr,
   readBillCollection,
   senateDdlPrefix,
   senateIterPrefix,
@@ -17,9 +21,9 @@ import {
   uniqueRecords,
 } from './bill-query.js';
 import type { BillPhase } from './bill-schema.js';
-import { type MemberId, parseBillKey } from './identifiers.js';
+import { canonicalBillPhase, type MemberId, parseBillKey } from './identifiers.js';
 import { select } from './sparql-client.js';
-import { rdfLiteral, textIndexExpression } from './sparql-literal.js';
+import { rdfLiteral } from './sparql-literal.js';
 
 /** A Senate index phase, including its own record URI when the phase belongs to Camera. */
 export interface SenatePhase extends BillPhase {
@@ -37,6 +41,43 @@ const senateNature: Record<NonNullable<BillFilters['nature']>, string> = {
   bilancio: 'bilancio',
   costituzionale: 'costituzional',
 };
+
+const titleWords = (title: string) =>
+  title
+    .normalize('NFC')
+    .toLowerCase()
+    .match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
+
+/** Read phase titles separately so title matching does not depend on a full-text extension. */
+async function matchingTitleRoots(term: number, query: string, signal: AbortSignal) {
+  const words = titleWords(query);
+  if (!words.length)
+    throw validationError('The search text needs a word or number.', {
+      reason: 'invalid_selector',
+      field: 'query',
+      recovery: { hint: 'Enter one or more terms from the Italian record text.' },
+    });
+  const matched = new Set<string>();
+  const size = 1000;
+  for (let offset = 0; ; offset += size) {
+    const { rows } = await select(
+      'senato',
+      `PREFIX osr:<${osr}> SELECT DISTINCT ?root ?title WHERE {
+        ?phase osr:legislatura ${term}; osr:titolo ?title .
+        ?step osr:ddl ?phase . ?root osr:fase ?step .
+      } ORDER BY STR(?root) STR(?title) LIMIT ${size} OFFSET ${offset}`,
+      signal,
+    );
+    for (const row of rows) {
+      const root = row.root?.value;
+      const title = row.title?.value;
+      if (!root?.startsWith(senateIterPrefix) || title === undefined) invalidBillData('senato');
+      const tokens = new Set(titleWords(title));
+      if (words.every((word) => tokens.has(word))) matched.add(root);
+    }
+    if (rows.length < size) return matched;
+  }
+}
 
 function senateSelect(
   columns: string,
@@ -74,6 +115,11 @@ export async function searchSenateBills(
   signal: AbortSignal,
 ) {
   const { query, origin, nature, status, initiative } = filters;
+  const matching = query ? await matchingTitleRoots(term, query, signal) : undefined;
+  if (matching?.size === 0) return [];
+  const found: BillOrder[] = [];
+  const batchSize = matching ? 500 : limit;
+  let boundary = after;
   const date = 'COALESCE(STR(?presented), "")';
   const conditions = [
     origin &&
@@ -88,29 +134,35 @@ export async function searchSenateBills(
       FILTER(STR(?status) = ${rdfLiteral(status)})
       OPTIONAL { ${step('?root', '?later', 'Later')} FILTER(?orderLater > ?orderLatest) }
       FILTER(!BOUND(?later))`,
-    query &&
-      `${step('?root', '?matching', 'Match')} ?matching osr:titolo ?matched .
-      ?matched bif:contains ${textIndexExpression(query)} .`,
     signer && `${step('?root', '?signed', 'Signed')} ${phaseMatch(signer)}`,
     dateFilters(filters, date),
-    billAfter(after, date),
   ]
     .filter(Boolean)
     .join('\n');
-  const { rows } = await senateSelect(
-    `?root (${date} AS ?date)`,
-    `${step('?root', '?first', 'First')}
-      ?first osr:legislatura ?term . FILTER(STR(?term) = "${term}")
-      FILTER(?orderFirst = 1)
-      OPTIONAL { ?first osr:dataPresentazione ?presented } ${conditions}`,
-    `ORDER BY DESC(?date) DESC(STR(?root)) LIMIT ${limit}`,
-    signal,
-  );
-  return rows.map((row): BillOrder => {
-    const uri = row.root?.value;
-    if (!uri?.startsWith(senateIterPrefix)) invalidBillData('senato');
-    return [row.date?.value ?? '', uri];
-  });
+  for (;;) {
+    const previous = boundary;
+    const { rows } = await senateSelect(
+      `?root (${date} AS ?date)`,
+      `${step('?root', '?first', 'First')}
+        ?first osr:legislatura ?term . FILTER(STR(?term) = "${term}")
+        FILTER(?orderFirst = 1)
+        OPTIONAL { ?first osr:dataPresentazione ?presented }
+        ${conditions} ${billAfter(boundary, date)}`,
+      `ORDER BY DESC(?date) DESC(STR(?root)) LIMIT ${batchSize}`,
+      signal,
+    );
+    for (const row of rows) {
+      const root = row.root?.value;
+      if (!root?.startsWith(senateIterPrefix)) invalidBillData('senato');
+      const order: BillOrder = [row.date?.value ?? '', root];
+      if (!matching || matching.has(root)) found.push(order);
+      if (found.length === limit) return found;
+      boundary = order;
+    }
+    if (rows.length < batchSize) return found;
+    if (!boundary || (previous && compareBillOrder(previous, boundary) >= 0))
+      invalidBillData('senato');
+  }
 }
 
 /** Resolve the Senate-index iter for an official phase URI or a term-qualified phase key. */
@@ -153,7 +205,7 @@ function readPhase(row: BillBindings, legislature: number): SenatePhase {
     !uri?.startsWith(senateDdlPrefix) ||
     !/^\d+$/u.test(uri.slice(senateDdlPrefix.length)) ||
     !phase ||
-    !/^[CS]\.[1-9]\d*(?:-[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)?$/u.test(phase) ||
+    !canonicalBillPhase.test(phase) ||
     !title ||
     !Number.isSafeInteger(order) ||
     order < 1
@@ -193,23 +245,31 @@ function readPhase(row: BillBindings, legislature: number): SenatePhase {
   };
 }
 
-/** Hydrate only emitted iter roots. The index has a small GET URL budget per batch. */
+/** Hydrate only emitted iter roots using RDF identity rather than string equality. */
 export async function readSenateIters(roots: readonly string[], term: number, signal: AbortSignal) {
   const byIter = new Map<string, SenatePhase[]>();
   for (let offset = 0; offset < roots.length; offset += 20) {
     const batch = roots.slice(offset, offset + 20);
-    const { rows } = await senateSelect(
-      '?root ?phase ?orderRead ?key ?title ?page ?stage ?nature ?initiative ?presented ?status ?statusDate ?shortTitle',
-      `${step('?root', '?phase', 'Read')} ${billBatch(batch, 'root')}
+    const terms = batch.map((root) => {
+      const id = root.slice(senateIterPrefix.length);
+      if (!root.startsWith(senateIterPrefix) || !/^\d+$/u.test(id)) invalidBillData('senato');
+      return `iter:${id}`;
+    });
+    const { rows } = await select(
+      'senato',
+      `PREFIX osr:<${osr}> PREFIX owl:<http://www.w3.org/2002/07/owl#>
+      PREFIX iter:<${senateIterPrefix}> SELECT DISTINCT
+      ?root ?phase ?orderRead ?key ?title ?page ?stage ?nature ?initiative ?presented ?status ?statusDate ?shortTitle WHERE {
+        ${step('?root', '?phase', 'Read')} FILTER(?root IN (${terms.join(', ')}))
         ?phase osr:fase ?key; osr:titolo ?title .
         OPTIONAL { ?phase owl:sameAs ?page FILTER(REGEX(STR(?page), "^https?://", "i")) }
         OPTIONAL { ?phase osr:presentatoTrasmesso ?stage } OPTIONAL { ?phase osr:natura ?nature }
         OPTIONAL { ?phase osr:descrIniziativa ?initiative } OPTIONAL { ?phase osr:dataPresentazione ?presented }
         OPTIONAL { ?phase osr:statoDdl ?status } OPTIONAL { ?phase osr:dataStatoDdl ?statusDate }
-        OPTIONAL { ?phase osr:sottotitolo ?shortTitle }`,
-      'ORDER BY STR(?root) ?orderRead STR(?phase)',
+        OPTIONAL { ?phase osr:sottotitolo ?shortTitle }
+      } ORDER BY STR(?root) ?orderRead STR(?phase)`,
       signal,
-      true,
+      billDetailCache,
     );
     for (const row of rows) {
       const root = row.root?.value;

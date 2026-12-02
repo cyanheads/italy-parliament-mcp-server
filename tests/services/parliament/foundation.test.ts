@@ -1,5 +1,6 @@
 /** @fileoverview Exercise parliamentary identifiers, keysets, and upstream source handling. */
 
+import { Buffer } from 'node:buffer';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -8,6 +9,9 @@ import { parseBillKey, parseMemberId, parseVoteKey } from '@/services/parliament
 import { decodeCursor, encodeCursor, mergePages } from '@/services/parliament/pagination.js';
 import { select } from '@/services/parliament/sparql-client.js';
 
+vi.mock('@/services/parliament/upstream-fetch.js', () => ({
+  fetchUpstream: (url: URL, init: RequestInit) => fetch(url, init),
+}));
 const fetchFixture = vi.fn<typeof fetch>();
 const signal = new AbortController().signal;
 const query = 'SELECT ?id WHERE { ?id a <urn:example:Record> }';
@@ -25,6 +29,59 @@ describe('federated SPARQL reads', () => {
   });
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it('counts decoded bytes across chunks, preserves exact-limit data, and cancels on overflow', async () => {
+    const encoder = new TextEncoder();
+    const payload = encoder.encode(
+      JSON.stringify({
+        head: { vars: ['id'] },
+        results: { bindings: [{ id: { type: 'literal', value: 'Città' } }] },
+      }),
+    );
+    const split = payload.indexOf(0xc3) + 1;
+    const cancel = vi.fn();
+    for (const close of [true, false]) {
+      const chunks = [payload.subarray(0, split), payload.subarray(split)];
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            const chunk = chunks.shift();
+            if (!chunk) throw new Error('Read past the supplied chunks');
+            controller.enqueue(chunk);
+            if (close && chunks.length === 0) controller.close();
+          },
+          cancel,
+        },
+        { highWaterMark: 0 },
+      );
+      fetchFixture.mockResolvedValueOnce(
+        new Response(body, {
+          headers: {
+            'content-type': 'application/json',
+            'content-encoding': 'gzip',
+            'content-length': '10',
+          },
+        }),
+      );
+      const result = select('camera', query, signal, {
+        ttlMs: 0,
+        maxResponseBytes: payload.byteLength - Number(!close),
+      });
+      if (close) {
+        await expect(result).resolves.toEqual({
+          variables: ['id'],
+          rows: [{ id: { type: 'literal', value: 'Città' } }],
+        });
+      } else {
+        await expect(result).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_response_too_large', chamber: 'camera' },
+        });
+      }
+    }
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetchFixture).toHaveBeenCalledTimes(2);
+  });
 
   it.each([
     [404, 'upstream_unavailable'],
@@ -156,6 +213,31 @@ describe('federated SPARQL reads', () => {
 });
 
 describe('shared keysets and identifiers', () => {
+  it('matches legacy filter key order and omissions without sorting decoded cursor values', () => {
+    const filters = { chamber: 'both', selector: { terms: [19, 18], omitted: undefined } };
+    const makeCursor = (submitted: unknown) =>
+      Buffer.from(
+        JSON.stringify({ version: 1, tool: 'example', filters: submitted, after: 'next' }),
+      ).toString('base64url');
+    const legacy = makeCursor({ selector: { terms: [19, 18] }, chamber: 'both' });
+    const changed = makeCursor({ chamber: 'both', selector: { terms: [18, 19] } });
+    const extra = makeCursor({
+      chamber: 'both',
+      selector: { terms: [19, 18], extra: { label: 'x' } },
+    });
+    const sort = vi.spyOn(Array.prototype, 'sort');
+    let calls: number;
+    try {
+      expect(decodeCursor(legacy, 'example', filters, z.string())).toBe('next');
+      expect(() => decodeCursor(changed, 'example', filters, z.string())).toThrow('Invalid cursor');
+      expect(() => decodeCursor(extra, 'example', filters, z.string())).toThrow('Invalid cursor');
+      calls = sort.mock.calls.length;
+    } finally {
+      sort.mockRestore();
+    }
+    expect(calls).toBe(0);
+  });
+
   it('merges across sources and continues after the last emitted ordering tuple', () => {
     const camera = [
       ['2026-11-30', 'camera:4'],

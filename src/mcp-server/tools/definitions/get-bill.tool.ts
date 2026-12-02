@@ -22,13 +22,22 @@ export const getBillTool = tool('itparl_get_bill', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Vote pagination was supplied without including all_votes.',
-      recovery: 'Include all_votes or omit limit and cursor.',
+      when: 'A bill selector is invalid or vote pagination is supplied without all_votes.',
+      recovery:
+        'Use a phase key from itparl_search_bills. Include all_votes or omit limit and cursor.',
+    },
+    {
+      reason: 'invalid_cursor',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The vote cursor is malformed or belongs to another bill.',
+      recovery:
+        'Pass all_votes.next_cursor with the same bill selector and all_votes, or omit cursor to restart.',
+      thrownBy: 'service',
     },
   ],
   async handler(input, ctx) {
     const { include, limit, cursor } = input;
-    const all_votes = include?.includes('all_votes') === true;
+    const all_votes = include?.includes('all_votes') ?? false;
     if (!all_votes && (limit !== undefined || cursor !== undefined))
       throw ctx.fail('invalid_selector', 'Vote pagination requires including all_votes.');
     const { key, identity, sources, notices } = await lookupBill(input, ctx.signal);

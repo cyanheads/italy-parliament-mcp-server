@@ -13,6 +13,7 @@ import { rdfLiteral, searchTerms } from './sparql-literal.js';
 const ocd = 'http://dati.camera.it/ocd/';
 const osr = 'http://dati.senato.it/';
 const graph = `FROM <${ocd}>`;
+const senatePrefixes = `PREFIX osr:<${osr}osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>`;
 const prefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<${osr}osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>`;
 const rootPrefixes = { camera: `${ocd}discussione.rdf/`, senato: `${osr}intervento/` };
 const dateSchema = z.union([z.literal(''), z.iso.date()]);
@@ -158,7 +159,7 @@ export function debateDetails(chamber: Chamber, roots: DebateRoot[], signal: Abo
   if (chamber === 'senato')
     return select(
       chamber,
-      `${prefixes}
+      `${senatePrefixes}
     SELECT DISTINCT ?root ?number ?senator ?name ?agenda ?agendaTitle ?phase ?phaseTerm WHERE {
       FILTER(?root IN (${ids}))
       ?root osr:seduta ?sitting . ?senator osr:interviene ?root .

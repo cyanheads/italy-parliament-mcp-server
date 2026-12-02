@@ -139,9 +139,10 @@ function pages(rows: Row[]): string[] {
   ];
 }
 
-const cameraMandateDetails = `${cameraDeputy}
+const cameraMandateDates = `${cameraDeputy}
   OPTIONAL { ?mandate ocd:startDate ?start }
-  OPTIONAL { ?mandate ocd:endDate ?end }
+  OPTIONAL { ?mandate ocd:endDate ?end }`;
+const cameraMandateDetails = `${cameraMandateDates}
   OPTIONAL { ?mandate ocd:motivoTermine ?reason }
   OPTIONAL { ?mandate ocd:rif_elezione ?election .
     OPTIONAL { ?election dc:coverage ?constituency }
@@ -149,9 +150,10 @@ const cameraMandateDetails = `${cameraDeputy}
     OPTIONAL { ?election ocd:tipoElezione ?electionType }
   }
   OPTIONAL { ?deputy dcterms:isReferencedBy ?page }`;
-const senateMandateDetails = `${senateMandate}
+const senateMandateDates = `${senateMandate}
   OPTIONAL { ?mandate osr:inizio ?start }
-  OPTIONAL { ?mandate osr:fine ?end }
+  OPTIONAL { ?mandate osr:fine ?end }`;
+const senateMandateDetails = `${senateMandateDates}
   OPTIONAL { ?mandate osr:tipoFineMandato ?reason }
   OPTIONAL { ?mandate osr:tipoElezione ?elected }
   OPTIONAL { ?mandate osr:tipoMandato ?electionType }
@@ -176,7 +178,7 @@ const publishedTerms = {
       OPTIONAL { ?person osr:professione ?occupation . ?occupation rdfs:label ?profession }`,
     group: `?person ocd:aderisce ?membership . ?membership osr:gruppo ?org .
       OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start }
-      OPTIONAL { ?membership osr:fine ?end } OPTIONAL { ?membership osr:carica ?role }
+      OPTIONAL { ?membership osr:fine ?end }
       OPTIONAL { ?membership rdfs:label ?label }`,
     committee: `?person osr:afferisce ?membership . ?membership osr:commissione ?org .
       OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start }
@@ -251,28 +253,38 @@ export async function memberProfiles(
   const profiles = new Map<string, MemberProfile>();
   if (!ids.length) return profiles;
   const terms = publishedTerms[chamber];
-  const bio = `${memberNamePattern(chamber)} OPTIONAL { ?person foaf:depiction ?photo } OPTIONAL { ?person foaf:gender ?gender } OPTIONAL { ?person foaf:homepage ?page } ${detail ? terms.bio : ''}`;
+  const bio = `${memberNamePattern(chamber)} OPTIONAL { ?person foaf:depiction ?photo }`;
+  const bioDetails = `OPTIONAL { ?person foaf:gender ?gender } OPTIONAL { ?person foaf:homepage ?page } ${terms.bio}`;
+  const mandateFields = '?mandate ?term ?start ?end';
+  const mandateDates = chamber === 'camera' ? cameraMandateDates : senateMandateDates;
+  const mandateDetails = chamber === 'camera' ? cameraMandateDetails : senateMandateDetails;
   const fields = '?org ?term ?name ?label ?role ?start ?end';
+  const groupRole =
+    chamber === 'senato' && detail ? 'OPTIONAL { ?membership osr:carica ?role }' : '';
   const [identities, mandates, groups, committees, governmentPosts] = await Promise.all([
     selectPeople(
       chamber,
       ids,
-      '?given ?surname ?photo ?gender ?page ?born ?place ?description ?profession',
-      bio,
+      detail
+        ? '?given ?surname ?photo ?gender ?page ?born ?place ?description ?profession'
+        : '?given ?surname ?photo',
+      detail ? `${bio} ${bioDetails}` : bio,
       signal,
     ),
     selectPeople(
       chamber,
       ids,
-      '?mandate ?term ?start ?end ?reason ?constituency ?district ?region ?electionType ?elected ?page',
-      chamber === 'camera' ? cameraMandateDetails : senateMandateDetails,
+      detail
+        ? `${mandateFields} ?reason ?constituency ?district ?region ?electionType ?elected ?page`
+        : mandateFields,
+      detail ? mandateDetails : mandateDates,
       signal,
     ),
     selectPeople(
       chamber,
       ids,
       fields,
-      `${terms.group} ${chamber === 'senato' ? senateTitles : ''}`,
+      `${terms.group} ${groupRole} ${chamber === 'senato' ? senateTitles : ''}`,
       signal,
     ),
     detail

@@ -5,6 +5,7 @@ import { getMemberTool } from '@/mcp-server/tools/definitions/get-member.tool.js
 import { searchMembersTool } from '@/mcp-server/tools/definitions/search-members.tool.js';
 import {
   camera,
+  continuation,
   expectParity,
   installSparqlFixture,
   literal,
@@ -22,6 +23,99 @@ const group = `${camera}gruppoParlamentare.rdf/gr01`;
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('returns Camera matches when the optional Senate crosswalk is unavailable', async () => {
+  const match = `${camera}persona.rdf/p339988`;
+  installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') return new Response(null, { status: 403 });
+    if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
+    if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri'))
+      return [
+        {
+          person: uri(match),
+          last: literal('testori'),
+          first: literal('ada'),
+          uri: literal(match),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return [{ person: uri(match), given: literal('Ada'), surname: literal('Testori') }];
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return [
+        {
+          person: uri(match),
+          mandate: uri(`${camera}mandatoCamera.rdf/m339988_19`),
+          term: term(19),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?org')) return [];
+    throw Error(`Unexpected Camera member request ${query}`);
+  });
+  const result = await runToolContract(searchMembersTool, {
+    chamber: 'camera',
+    legislature: 19,
+    query: 'Testori',
+  });
+  const output = expectParity(result);
+  expect(output).toMatchObject({
+    items: [{ member_id: 'camera:339988', name: 'Ada Testori', chambers: ['camera'] }],
+    notices: [expect.objectContaining({ code: 'incomplete_member_crosswalk' })],
+    sources: [expect.objectContaining({ chamber: 'camera' })],
+    next_cursor: null,
+  });
+  expect(output.items).not.toHaveProperty('0.alternate_member_id');
+  const strict = await runToolContract(getMemberTool, { member_id: 'camera:339988' });
+  expect(strict.structuredContent).toMatchObject({
+    error: { data: { reason: 'upstream_unavailable' } },
+  });
+});
+
+it('hydrates every senator on a maximum page and resumes before the first unseen identity', async () => {
+  const identities = Array.from({ length: 101 }, (_, index) => `${senate}senatore/${4500 + index}`);
+  installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+    if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri')) {
+      const after = identities.findIndex((v) => query.includes(`?uri > "${v}"`));
+      return identities.slice(after + 1, after + 26).map((v) => ({
+        person: uri(v),
+        last: literal('rossi'),
+        first: literal('ada'),
+        uri: literal(v),
+      }));
+    }
+    const selected = identities.filter((v) => query.includes(`<${v}>`));
+    if (selected.length > 12) return new Response(null, { status: 403 });
+    if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return selected.map((v) => ({
+        person: uri(v),
+        given: literal('Ada'),
+        surname: literal('Rossi'),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return selected.map((v) => ({
+        person: uri(v),
+        mandate: uri(`${senate}mandato/S_19_${v.split('/').at(-1)}_1`),
+        term: literal('19'),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?org')) return [];
+    throw Error(`Unexpected Senate member request ${query}`);
+  });
+  const args = { chamber: 'senato', legislature: 19, limit: 100 } as const;
+  const first = expectParity(await runToolContract(searchMembersTool, args));
+  expect(first.items).toEqual(
+    identities
+      .slice(0, 100)
+      .map((v) =>
+        expect.objectContaining({ member_id: `senato:${v.split('/').at(-1)}`, legislatures: [19] }),
+      ),
+  );
+  const next = expectParity(
+    await runToolContract(searchMembersTool, { ...args, cursor: continuation(first) }),
+  );
+  expect(next).toMatchObject({ items: [{ member_id: 'senato:4600' }], next_cursor: null });
 });
 
 it('follows a published crosswalk and preserves multiple mandates and roles', async () => {
@@ -239,6 +333,41 @@ it('uses the current term and resumes tied names without dropping either member'
   expect(resultText(conflict)).toContain('current legislature');
 });
 
+it('paginates Camera person IRIs without counting deputy mandate IRIs as separate people', async () => {
+  const candidates = [person, deputy].map((value) => ({
+    person: uri(value),
+    uri: literal(value),
+    last: literal('rossi'),
+    first: literal('ada'),
+  }));
+  installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') return [];
+    if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
+    if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri'))
+      return query.includes('?person a foaf:Person') ? candidates.slice(0, 1) : candidates;
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return [{ person: uri(person), given: literal('Ada'), surname: literal('Rossi') }];
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return [
+        {
+          person: uri(person),
+          mandate: uri(`${camera}mandatoCamera.rdf/m301558_19`),
+          term: term(19),
+        },
+      ];
+    return [];
+  });
+  const result = await runToolContract(searchMembersTool, {
+    chamber: 'camera',
+    legislature: 19,
+    limit: 1,
+  });
+  expect(expectParity(result)).toMatchObject({
+    items: [{ member_id: 'camera:301558' }],
+    next_cursor: null,
+  });
+});
+
 it('returns a recoverable missing member and rejects invalid selectors before HTTP', async () => {
   const requests = installSparqlFixture(() => []);
   const missing = await runToolContract(getMemberTool, { member_id: 'senato:999999' });
@@ -313,6 +442,7 @@ it('returns a capped empty member page and rejects a group from the wrong chambe
     next_cursor: null,
     notices: [{ code: 'limit_clamped' }, { code: 'no_matches', reference_topic: 'groups' }],
   });
+  const beforeInvalid = requests.length;
   const invalid = await runToolContract(searchMembersTool, {
     chamber: 'senato',
     group_id: 'camera:gr01',
@@ -321,5 +451,5 @@ it('returns a capped empty member page and rejects a group from the wrong chambe
     error: { data: { reason: 'invalid_selector', field: 'group_id' } },
   });
   expect(resultText(invalid)).toContain('different chamber');
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(beforeInvalid);
 });

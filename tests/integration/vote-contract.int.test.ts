@@ -23,6 +23,81 @@ const osr = `${senate}osr/`;
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('reports recovery on both surfaces when the bill and search legislatures conflict', async () => {
+  const requests = installSparqlFixture(() => {
+    throw Error('An invalid selector should not reach the publisher.');
+  });
+  const result = await runToolContract(searchVotesTool, {
+    bill_key: '19:C.3189',
+    legislature: 18,
+  });
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: {
+        data: {
+          reason: 'invalid_selector',
+          field: 'bill_key',
+          recovery: {
+            hint: expect.stringContaining('Use a bill key from the same legislature'),
+          },
+        },
+      },
+    },
+  });
+  expect(resultText(result)).toContain('Use a bill key from the same legislature');
+  expect(requests).toHaveLength(0);
+});
+
+it('hydrates every vote on a maximum Senate page and resumes at the first unseen identity', async () => {
+  const identities = Array.from(
+    { length: 501 },
+    (_, index) => `${senate}votazione/19-481-${999 - index}`,
+  );
+  const joinedBillVote = identities[1];
+  installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    if (query.includes('AS ?orderDate')) {
+      return (query.includes('STR(?v) <') ? identities.slice(500) : identities).map((v) => ({
+        v: uri(v),
+        orderDate: literal('2026-09-21'),
+      }));
+    }
+    const selected = identities.filter((v) => query.includes(`<${v}>`));
+    if (selected.length > 12) return new Response(null, { status: 403 });
+    if (query.includes('SELECT DISTINCT ?v ?linked'))
+      return joinedBillVote && selected.includes(joinedBillVote)
+        ? [
+            {
+              v: uri(joinedBillVote),
+              phase: literal('S.427-731-888-891-B'),
+              phaseTerm: literal('19'),
+            },
+          ]
+        : [];
+    if (query.includes('SELECT DISTINCT ?v ?label'))
+      return selected.map((v) => ({ v: uri(v), esito: literal('approvato') }));
+    throw Error(`Unexpected Senate vote request ${query}`);
+  });
+  const args = { chamber: 'senato', legislature: 19, limit: 500 } as const;
+  const first = expectParity(await runToolContract(searchVotesTool, args));
+  expect(first.items).toEqual(
+    identities
+      .slice(0, 500)
+      .map((v) =>
+        expect.objectContaining({ key: `senato:${v.split('/').at(-1)}`, outcome: 'approved' }),
+      ),
+  );
+  expect(first.items).toHaveProperty('1.bill', {
+    key: '19:S.427-731-888-891-B',
+    basis: 'agenda_item',
+  });
+  const next = expectParity(
+    await runToolContract(searchVotesTool, { ...args, cursor: continuation(first) }),
+  );
+  expect(next).toMatchObject({ items: [{ key: 'senato:19-481-499' }], next_cursor: null });
+});
+
 describe('itparl_get_vote', () => {
   it('distinguishes an empty lookup from a publisher row missing its required vote identity', async () => {
     const absent = `${camera}votazione.rdf/vs19_999_001`;
@@ -61,6 +136,8 @@ describe('itparl_get_vote', () => {
       last: literal('Rossi'),
     };
     const requests = installSparqlFixture((query) => {
+      if (query.includes('SELECT DISTINCT ?v ?property') && !query.includes('VALUES ?v'))
+        return new Response(null, { status: 504 });
       if (query.includes('SELECT DISTINCT ?v ?property'))
         return [
           {
@@ -73,12 +150,13 @@ describe('itparl_get_vote', () => {
             v: uri(cameraVote),
             property: uri(`${camera}rif_seduta`),
             value: uri(pdf),
-            sittingNumber: literal('753'),
           },
           { v: uri(cameraVote), property: uri(`${camera}votazioneFinale`), value: literal('1') },
           { v: uri(cameraVote), property: uri(`${camera}favorevoli`), value: literal('2') },
           { v: uri(cameraVote), property: uri(`${camera}contrari`), value: literal('0') },
         ];
+      if (query.includes('SELECT DISTINCT ?value ?sittingType'))
+        return [{ value: uri(pdf), sittingNumber: literal('753') }];
       if (query.includes('SELECT DISTINCT ?v ?linked'))
         return [{ v: uri(cameraVote), linked: uri(`${camera}attocamera.rdf/ac19_3189`) }];
       if (query.includes('SELECT DISTINCT ?member ?published'))
@@ -168,21 +246,16 @@ describe('itparl_get_vote', () => {
   it('uses Senate sitting metadata and agenda linkage, with published roster coverage', async () => {
     const label = 'Disegno di legge n. 2065. Votazione questione di fiducia';
     installSparqlFixture((query) => {
-      if (query.includes('SELECT DISTINCT ?v ?property'))
+      if (query.includes('SELECT DISTINCT ?v ?label'))
         return [
           {
             v: uri(senateVote),
-            property: uri('http://www.w3.org/2000/01/rdf-schema#label'),
-            value: literal(label),
-          },
-          {
-            v: uri(senateVote),
-            property: uri(`${osr}seduta`),
-            value: uri(`${senate}sedutaassemblea/19-481`),
+            label: literal(label),
+            seduta: uri(`${senate}sedutaassemblea/19-481`),
             sittingDate: literal('2026-09-09'),
             sittingNumber: literal('481'),
+            presenti: literal('1'),
           },
-          { v: uri(senateVote), property: uri(`${osr}presenti`), value: literal('1') },
         ];
       if (query.includes('SELECT DISTINCT ?v ?linked'))
         return [{ v: uri(senateVote), phase: literal('S.2066'), phaseTerm: literal('19') }];
@@ -232,10 +305,14 @@ describe('itparl_search_votes', () => {
         );
       }
       if (query.includes('COUNT(DISTINCT ?v)'))
-        return [{ position: literal('for'), count: literal('2') }];
+        return [{ published: uri(`${osr}favorevole`), count: literal('2') }];
       if (query.includes('SELECT DISTINCT ?v ?linked')) return [];
       const v = uri(query.includes(senateVote) ? senateVote : older);
-      if (query.includes('SELECT DISTINCT ?v ?property')) return [{ v }];
+      if (
+        query.includes('SELECT DISTINCT ?v ?property') ||
+        query.includes('SELECT DISTINCT ?v ?label')
+      )
+        return [{ v }];
       if (query.includes('SELECT DISTINCT ?v ?published'))
         return [{ v, published: uri(`${osr}favorevole`) }];
       throw Error(`Unexpected query ${query}`);
@@ -323,8 +400,14 @@ describe('itparl_search_votes', () => {
       if (query.includes('AS ?orderDate'))
         return [{ v, orderDate: literal(senateRow ? '2026-09-09' : '20260909') }];
       if (query.includes('COUNT(DISTINCT ?v)'))
-        return [{ position: literal('for'), count: literal(senateRow ? '3' : '2') }];
-      if (query.includes('SELECT DISTINCT ?v ?property')) return [{ v }];
+        return senateRow
+          ? [{ published: uri(`${osr}favorevole`), count: literal('3') }]
+          : [{ position: literal('for'), count: literal('2') }];
+      if (
+        query.includes('SELECT DISTINCT ?v ?property') ||
+        query.includes('SELECT DISTINCT ?v ?label')
+      )
+        return [{ v }];
       if (query.includes('SELECT DISTINCT ?v ?linked')) return [];
       if (query.includes('SELECT DISTINCT ?v ?published'))
         return [{ v, published: senateRow ? uri(`${osr}favorevole`) : literal('Favorevole') }];
@@ -354,7 +437,7 @@ describe('itparl_search_votes', () => {
     )?.query;
     expect(cameraRoots).toContain(cameraMember);
     expect(cameraRoots).toContain('ocd:richiestaFiducia');
-    expect(cameraRoots).toContain('"20260901"');
+    expect(cameraRoots).toContain('(?rawDate) >= 20260901');
     const senateSummary = requests.find(
       ({ query, chamber }) => chamber === 'senato' && query.includes('COUNT(DISTINCT ?v)'),
     )?.query;
@@ -406,6 +489,9 @@ describe('itparl_search_votes', () => {
       notices: [expect.objectContaining({ code: 'partial_source_coverage' })],
     });
     expect(requests.every(({ chamber }) => chamber === 'camera')).toBe(true);
+    expect(requests[0]?.query).toContain(
+      'FILTER(COALESCE(<http://www.w3.org/2001/XMLSchema#integer>(?rawDate), 0) < 20261102',
+    );
     expect(requests[0]?.query).toContain(`STR(?v) < "${newer}"`);
     state = 'failed';
     requests.length = 0;
