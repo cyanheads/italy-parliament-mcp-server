@@ -1,0 +1,404 @@
+/** @fileoverview Search and hydrate oversight acts from the Camera and Senate graphs. */
+
+import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { z } from 'zod';
+import { cameraLegislature } from './bill-query.js';
+import { readChambers } from './federation.js';
+import { type Legislature, type MemberId, parseMemberId } from './identifiers.js';
+import type { MemberIds } from './members.js';
+import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from './pagination.js';
+import type { questionInput, questionRow } from './question-schema.js';
+import { legislatures } from './reference-data.js';
+import { type Chamber, chamberSchema, type RdfTerm, select, sourcesFor } from './sparql-client.js';
+import { rdfLiteral } from './sparql-literal.js';
+
+type Input = z.infer<typeof questionInput>;
+type Act = z.infer<typeof questionRow>;
+type Row = Record<string, RdfTerm>;
+const toolName = 'itparl_search_questions';
+const prefixes =
+  'PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX osr:<http://dati.senato.it/osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX dcterms:<http://purl.org/dc/terms/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>';
+const dataset = (chamber: Chamber) =>
+  chamber === 'camera' ? 'FROM <http://dati.camera.it/ocd/>' : '';
+const afterKey = z.strictObject({ date: z.string(), id: z.string() });
+const pageState = z.strictObject({
+  active: z.array(chamberSchema).min(1).max(2),
+  missing: z
+    .array(
+      z.strictObject({
+        chamber: chamberSchema,
+        reason: z.enum([
+          'upstream_timeout',
+          'upstream_rate_limited',
+          'upstream_unavailable',
+          'upstream_invalid_response',
+        ]),
+      }),
+    )
+    .max(1),
+  camera: afterKey.optional(),
+  senato: afterKey.optional(),
+});
+type After = z.infer<typeof afterKey>;
+const base = {
+  camera: 'http://dati.camera.it/ocd/aic.rdf/',
+  senato: 'http://dati.senato.it/sindacatoispettivo/',
+};
+function invalid(message: string) {
+  return validationError(message, {
+    reason: 'invalid_selector',
+    recovery: {
+      hint: 'Check the selector against the question_types or legislatures reference topic.',
+    },
+  });
+}
+function malformed(chamber: Chamber) {
+  return serviceUnavailable('An oversight act row is missing required source fields.', {
+    chamber,
+    reason: 'upstream_invalid_response',
+  });
+}
+function publishedDate(value: string) {
+  return value
+    .match(/^(\d{4})-?(\d{2})-?(\d{2})/u)
+    ?.slice(1, 4)
+    .join('-');
+}
+function eligible(chamber: Chamber, term?: Legislature) {
+  return (
+    term === undefined || (typeof term === 'number' && term >= (chamber === 'camera' ? 7 : 13))
+  );
+}
+function signatoryFilter(chamber: Chamber, id: MemberId) {
+  if (chamber === 'senato')
+    return `?act osr:iniziativa ?signature . ?signature osr:senatore <${id.uri}> .`;
+  return `?act (ocd:primo_firmatario|ocd:altro_firmatario) ?deputy . FILTER(STRSTARTS(STR(?deputy),${rdfLiteral(`http://dati.camera.it/ocd/deputato.rdf/d${id.id}_`)}))`;
+}
+function criteria(
+  chamber: Chamber,
+  input: Pick<Input, 'legislature' | 'type' | 'date_from' | 'date_to' | 'addressee' | 'concluded'>,
+  member?: MemberId,
+) {
+  const cam = chamber === 'camera';
+  const clauses = [
+    cam
+      ? '?act a ocd:aic ; dc:type ?kind ; dc:identifier ?number ; ocd:rif_leg ?term . OPTIONAL { ?act ocd:startDate ?day }'
+      : '?act a osr:SindacatoIspettivo ; osr:tipo ?kind ; osr:numero ?number ; osr:legislatura ?term . OPTIONAL { ?act osr:dataPresentazione ?day }',
+  ];
+  if (input.legislature !== undefined)
+    clauses.push(
+      cam
+        ? `FILTER(?term=<${cameraLegislature(input.legislature)}>)`
+        : `FILTER(?term=${input.legislature})`,
+    );
+  if (input.type) clauses.push(`FILTER(STR(?kind)=${rdfLiteral(input.type)})`);
+  if (input.date_from)
+    clauses.push(
+      `FILTER(STR(?day)>=${rdfLiteral(cam ? input.date_from.replaceAll('-', '') : input.date_from)})`,
+    );
+  if (input.date_to)
+    clauses.push(
+      `FILTER(STR(?day)<=${rdfLiteral(cam ? input.date_to.replaceAll('-', '') : input.date_to)})`,
+    );
+  if (member) clauses.push(signatoryFilter(chamber, member));
+  if (input.concluded !== undefined)
+    clauses.push(
+      `?act ocd:concluso ?done . FILTER(STR(?done)=${rdfLiteral(input.concluded ? '1' : '0')})`,
+    );
+  if (input.addressee) {
+    clauses.push('?act ocd:destinatario ?office .');
+    if (/^camera:og[\d_]+$/u.test(input.addressee))
+      clauses.push(
+        `FILTER(?office=<http://dati.camera.it/ocd/organoGoverno.rdf/${input.addressee.slice(7)}>)`,
+      );
+    else
+      clauses.push(
+        `?office rdfs:label ?officeName . FILTER(CONTAINS(LCASE(STR(?officeName)),LCASE(${rdfLiteral(input.addressee)})))`,
+      );
+  }
+  return clauses.join(' ');
+}
+function iri(chamber: Chamber, value: string) {
+  if (
+    !value.startsWith(base[chamber]) ||
+    !/^[a-zA-Z0-9_-]+$/u.test(value.slice(base[chamber].length))
+  )
+    throw malformed(chamber);
+  return `<${value}>`;
+}
+function afterFilter(after?: After) {
+  if (!after) return '';
+  const tail = `STR(?act)<${rdfLiteral(after.id)}`;
+  return after.date
+    ? `FILTER(!BOUND(?day) || STR(?day)<${rdfLiteral(after.date)} || (STR(?day)=${rdfLiteral(after.date)} && ${tail}))`
+    : `FILTER(!BOUND(?day) && ${tail})`;
+}
+function rootAct(chamber: Chamber, row: Row) {
+  const id = row.act?.value,
+    number = row.number?.value,
+    kind = row.kind?.value,
+    rawTerm = row.term?.value;
+  if (!id || !number || !kind || !rawTerm) throw malformed(chamber);
+  iri(chamber, id);
+  const legislature = Number(chamber === 'camera' ? rawTerm.split('repubblica_')[1] : rawTerm);
+  if (!Number.isSafeInteger(legislature) || legislature < 1) throw malformed(chamber);
+  const date = row.day && publishedDate(row.day.value);
+  const item: Act = {
+    key: `${chamber}:${id.slice(base[chamber].length)}`,
+    chamber,
+    number,
+    type: kind,
+    legislature,
+    texts: [],
+    ...(date && { date }),
+    ...(chamber === 'camera' && { addressees: [] }),
+  };
+  return { item, position: { id, date: row.day?.value ?? '' } };
+}
+
+async function getPage(
+  chamber: Chamber,
+  input: Input,
+  member: MemberId | undefined,
+  after: After | undefined,
+  limit: number,
+  signal: AbortSignal,
+) {
+  const pattern = criteria(chamber, input, member);
+  const result = await select(
+    chamber,
+    `${prefixes} SELECT DISTINCT ?act ?number ?kind ?term ?day ${dataset(chamber)} WHERE { ${pattern} ${afterFilter(after)} } ORDER BY DESC(?day) DESC(STR(?act)) LIMIT ${limit}`,
+    signal,
+  );
+  return result.rows.map((row) => rootAct(chamber, row));
+}
+
+type QuestionRoot = ReturnType<typeof rootAct>;
+
+async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSignal) {
+  for (let start = 0; start < roots.length; start += 20) {
+    const batch = roots.slice(start, start + 20);
+    const ids = batch.map(({ position }) => iri(chamber, position.id));
+    const matches = `FILTER(${ids.map((id) => `?act=${id}`).join(' || ')})`;
+    // Query the few record properties needed by the tool separately from signatories and offices.
+    const predicates =
+      chamber === 'camera'
+        ? ['dc:title', 'ocd:concluso', 'dc:relation', 'dcterms:isReferencedBy', 'dc:creator']
+        : ['rdfs:label', 'osr:esito', 'osr:URLTesto'];
+    const recordQuery = `SELECT DISTINCT ?act ?p ?value ${dataset(chamber)} WHERE { ?act ?p ?value . ${matches} FILTER(${predicates.map((p) => `?p=${p}`).join(' || ')}) }`;
+    const signerQuery =
+      chamber === 'camera'
+        ? `SELECT DISTINCT ?act ?p ?person ?first ?last FROM <http://dati.camera.it/ocd/> WHERE { ?act ?p ?person . ${matches} FILTER(?p=ocd:primo_firmatario || ?p=ocd:altro_firmatario) OPTIONAL { ?person foaf:firstName ?first; foaf:surname ?last } }`
+        : `SELECT DISTINCT ?act ?sig ?person ?name WHERE { ?act osr:iniziativa ?sig . ${matches} OPTIONAL { ?sig osr:senatore ?person } OPTIONAL { ?sig osr:presentatore ?name } }`;
+    const [records, signers, offices] = await Promise.all([
+      select(chamber, `${prefixes} ${recordQuery}`, signal),
+      select(chamber, `${prefixes} ${signerQuery}`, signal),
+      chamber === 'camera'
+        ? select(
+            chamber,
+            `${prefixes} SELECT DISTINCT ?act ?office ?name FROM <http://dati.camera.it/ocd/> WHERE { ?act ocd:destinatario ?office . ${matches} OPTIONAL { ?office rdfs:label ?name } }`,
+            signal,
+          )
+        : undefined,
+    ]);
+    for (const { item, position } of batch) {
+      const fields = records.rows.filter((row) => row.act?.value === position.id);
+      for (const field of fields) {
+        const p = field.p?.value,
+          value = field.value?.value;
+        if (!value || !p) continue;
+        if (p.endsWith('/title') || p.endsWith('#label')) item.title = value.trim();
+        if (p.endsWith('/concluso') && ['0', '1'].includes(value)) item.concluded = value === '1';
+        if (p.endsWith('/esito')) item.outcome = value;
+        if (
+          (p.endsWith('/URLTesto') || p.endsWith('/isReferencedBy') || p.endsWith('/relation')) &&
+          !item.texts.some((link) => link.url === value)
+        )
+          item.texts.push({ url: value });
+      }
+      const signatures = signers.rows.filter((row) => row.act?.value === position.id);
+      const first =
+        chamber === 'camera'
+          ? signatures.find((row) => row.p?.value.endsWith('/primo_firmatario'))
+          : signatures.find(
+              (row) =>
+                row.sig?.value ===
+                `http://dati.senato.it/iniziativa/INIZ-SINDISP-${position.id.slice(base.senato.length)}-1`,
+            );
+      const cameraCreator = fields.find((row) => row.p?.value.endsWith('/creator'))?.value?.value;
+      const name =
+        first?.name?.value ??
+        (first?.first && first.last ? `${first.first.value} ${first.last.value}` : cameraCreator);
+      if (first && name) {
+        const ident = first.person?.value.match(
+          chamber === 'camera' ? /\/deputato\.rdf\/d(\d+)_/u : /\/senatore\/(\d+)$/u,
+        )?.[1];
+        const printedGroup = cameraCreator?.match(/\((.+)\)\s*$/u)?.[1];
+        item.first_signatory = {
+          name,
+          ...(ident && { member_id: `${chamber}:${ident}` }),
+          ...(printedGroup && { published_group: printedGroup }),
+        };
+      }
+      if (chamber === 'camera') {
+        item.co_signer_count = new Set(
+          signatures
+            .filter((row) => row.p?.value.endsWith('/altro_firmatario'))
+            .map((row) => row.person?.value),
+        ).size;
+        item.addressees =
+          offices?.rows
+            .filter((row) => row.act?.value === position.id && row.office)
+            .map((row) => ({
+              key: `camera:${row.office?.value.split('/').at(-1)}`,
+              ...(row.name && { name: row.name.value }),
+            })) ?? [];
+      } else if (first) {
+        item.co_signer_count = new Set(
+          signatures
+            .filter((row) => row.sig?.value !== first.sig?.value)
+            .map((row) => row.person?.value ?? row.sig?.value),
+        ).size;
+      }
+    }
+  }
+}
+
+/** Count distinct acts for the member's resolved chamber identities without paging results. */
+export async function countSignedQuestions(ids: MemberIds, term: Legislature, signal: AbortSignal) {
+  const counts = await Promise.all(
+    [ids.camera, ids.senato]
+      .filter((id): id is MemberId => !!id && eligible(id.chamber, term))
+      .map(async (member) => {
+        const chamber = member.chamber;
+        const { rows } = await select(
+          chamber,
+          `${prefixes} SELECT (COUNT(DISTINCT ?act) AS ?count) ${dataset(chamber)} WHERE { ${criteria(chamber, { legislature: term }, member)} }`,
+          signal,
+        );
+        const count = Number(rows[0]?.count?.value);
+        if (!Number.isSafeInteger(count) || count < 0) throw malformed(chamber);
+        return count;
+      }),
+  );
+  return counts.reduce((sum, value) => sum + value, 0);
+}
+
+/** Search both published collections with independent keyset positions. */
+export async function searchQuestions(input: Input, signal: AbortSignal) {
+  const { cursor, limit, ...filters } = input;
+  const { limit_applied, notices } = applyLimit(limit, 100);
+  if (input.date_from && input.date_to && input.date_from > input.date_to)
+    throw invalid('date_from must precede date_to.');
+  if (
+    input.legislature !== undefined &&
+    !legislatures.some((l) => l.legislature === input.legislature)
+  )
+    throw invalid('Unknown legislature.');
+  const onlyCamera = !!input.addressee || input.concluded !== undefined;
+  if (onlyCamera && input.chamber === 'senato')
+    throw invalid('The Senate does not publish addressees or a concluded flag.');
+  const member = input.member_id ? parseMemberId(input.member_id) : undefined;
+  const chosen: Chamber[] = input.chamber === 'both' ? ['camera', 'senato'] : [input.chamber];
+  const candidates = chosen.filter(
+    (c) =>
+      (!onlyCamera || c === 'camera') &&
+      eligible(c, input.legislature) &&
+      (!member || member.chamber === c),
+  );
+  if (candidates.length !== chosen.length)
+    notices.push({
+      code: 'question_coverage',
+      message:
+        'The filters restrict coverage by chamber, member identifier or published legislature.',
+      reference_topic: 'question_types',
+    });
+  const state = cursor ? decodeCursor(cursor, toolName, filters, pageState) : undefined;
+  if (
+    state &&
+    (new Set(state.active).size !== state.active.length ||
+      state.active.some((c) => !candidates.includes(c)) ||
+      state.missing.some(
+        (x) => !candidates.includes(x.chamber) || state.active.includes(x.chamber),
+      ) ||
+      state.active.length + state.missing.length !== candidates.length)
+  )
+    throw validationError('Invalid contributor set in oversight-act cursor.', {
+      reason: 'invalid_cursor',
+    });
+  for (const missing of state?.missing ?? [])
+    notices.push({
+      code: 'partial_source_coverage',
+      ...missing,
+      message:
+        'This page retains the previous partial chamber coverage. Restart without a cursor to retry both sources.',
+    });
+  const { completed, notices: partial } = await readChambers(
+    state?.active ?? candidates,
+    !state && candidates.length > 1,
+    signal,
+    (chamber) => getPage(chamber, input, member, state?.[chamber], limit_applied + 1, signal),
+  );
+  const order = (a: QuestionRoot, b: QuestionRoot) => {
+    const byDate = (b.item.date ?? '').localeCompare(a.item.date ?? '');
+    return byDate || (a.position.id > b.position.id ? -1 : Number(a.position.id < b.position.id));
+  };
+  let active = completed.map((part) => part.chamber);
+  let merged = mergePages(
+    completed.map((part) => part.value),
+    order,
+    limit_applied,
+  );
+  const details = await readChambers(active, !state && active.length > 1, signal, (chamber) =>
+    hydrate(
+      chamber,
+      merged.items.filter((root) => root.item.chamber === chamber),
+      signal,
+    ),
+  );
+  if (details.notices.length) {
+    partial.push(...details.notices);
+    active = details.completed.map((part) => part.chamber);
+    const hydrated = new Set(merged.items);
+    merged = mergePages(
+      completed.filter((part) => active.includes(part.chamber)).map((part) => part.value),
+      order,
+      limit_applied,
+    );
+    await Promise.all(
+      active.map((chamber) =>
+        hydrate(
+          chamber,
+          merged.items.filter((root) => root.item.chamber === chamber && !hydrated.has(root)),
+          signal,
+        ),
+      ),
+    );
+  }
+  const missing =
+    state?.missing ??
+    partial.flatMap((n) => ('chamber' in n ? [{ chamber: n.chamber, reason: n.reason }] : []));
+  const positions: { camera?: After; senato?: After } = {
+    ...(state?.camera && { camera: state.camera }),
+    ...(state?.senato && { senato: state.senato }),
+  };
+  for (const row of merged.items) positions[row.item.chamber] = row.position;
+  const noticesOut: Notice[] = [...notices, ...partial];
+  if (!merged.items.length)
+    noticesOut.push({
+      code: 'empty_results',
+      message:
+        'No oversight acts matched the selected sources and filters. Check the published types or widen the date interval.',
+      reference_topic: 'question_types',
+    });
+  return {
+    items: merged.items.map((row) => row.item),
+    ...(input.legislature !== undefined && { legislature_applied: input.legislature }),
+    limit_applied,
+    next_cursor: merged.hasMore
+      ? encodeCursor(toolName, filters, { active, missing, ...positions })
+      : null,
+    notices: noticesOut,
+    sources: sourcesFor(active),
+  };
+}

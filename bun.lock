@@ -6,6 +6,8 @@
       "name": "italy-parliament-mcp-server",
       "dependencies": {
         "@cyanheads/mcp-ts-core": "^0.13.25",
+        "@traqula/generator-sparql-1-1": "1.5.0",
+        "@traqula/parser-sparql-1-1": "1.5.0",
         "pino-pretty": "^13.2.0",
         "zod": "^4.6.7",
       },
@@ -131,6 +133,16 @@
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.1.1", "", {}, "sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA=="],
 
     "@socketsecurity/bun-security-scanner": ["@socketsecurity/bun-security-scanner@1.1.3", "", {}, "sha512-etUBYn5rx/ubI2JaAplX/Dr48X4uufcXVxvcVp68DZFne+ROlUQTcEw7pJFgq6UY4PWbChvhWnoNQBnFWwXyEA=="],
+
+    "@traqula/chevrotain": ["@traqula/chevrotain@1.1.0", "", {}, "sha512-VpcoQKb2ZnsOQPlPO2mE9hfR0Aidp7drwTCtaXfpdRHGkXeQ5Nv4rnxmxwUoEDRzu6b/3z4n8oTd+sYhe4fAaA=="],
+
+    "@traqula/core": ["@traqula/core@1.5.0", "", { "dependencies": { "@traqula/chevrotain": "^1.1.0" } }, "sha512-KU2yDB2/Lf3Ay1bhHcIbwL2cAjW7EISUhO4n9MlugxDgHwOd5GswFUkxQIyu66E6pHPVoklL5VASV7pJG26RvA=="],
+
+    "@traqula/generator-sparql-1-1": ["@traqula/generator-sparql-1-1@1.5.0", "", { "dependencies": { "@traqula/core": "^1.5.0", "@traqula/rules-sparql-1-1": "^1.5.0" } }, "sha512-tx/swfS/8/M05pJgsxUxbrSIW4LCJt71VbguK+qoelVXm9O56H4qQGwTbs99w9R++m5h/nDxkf/h/Y5G6jlVxA=="],
+
+    "@traqula/parser-sparql-1-1": ["@traqula/parser-sparql-1-1@1.5.0", "", { "dependencies": { "@traqula/core": "^1.5.0", "@traqula/rules-sparql-1-1": "^1.5.0" } }, "sha512-7CrkJxArlOpsQB6omr4s38xEiCncJk4NJ622S8YYcHbNyS4fXmB1nPcSVHKNNzyXP6wYLlsPKyCrInpYzkJInw=="],
+
+    "@traqula/rules-sparql-1-1": ["@traqula/rules-sparql-1-1@1.5.0", "", { "dependencies": { "@traqula/chevrotain": "^1.1.0", "@traqula/core": "^1.5.0" } }, "sha512-wkTSHGwJkjhs/tUHR0Up4KvwBlK+zvsEhWVCcPcmEDIHE124237hMo4ZPhk9UYMILKJbaqpUbaFg2VZ5DiWK2Q=="],
 
     "@types/chai": ["@types/chai@5.2.3", "", { "dependencies": { "@types/deep-eql": "*", "assertion-error": "^2.0.1" } }, "sha512-Mw558oeA9fFbv65/y4mHtXDs9bPnFMZAL/jxdPFUpOHHIXX91mcgEHbS5Lahr+pwZFR8A7GQleRWeI6cGFC2UA=="],
 

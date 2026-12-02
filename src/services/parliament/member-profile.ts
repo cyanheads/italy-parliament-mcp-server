@@ -1,0 +1,396 @@
+/** @fileoverview Hydrate published member biographies and independent membership timelines. */
+
+import { z } from 'zod';
+import {
+  type Legislature,
+  legislatureSchema,
+  type MemberId,
+  parseMemberId,
+} from './identifiers.js';
+import {
+  cameraDeputy,
+  cameraGraph,
+  type MemberIds,
+  memberRows,
+  memberValues,
+  senateMandate,
+  senateMembers,
+} from './member-crosswalk.js';
+import type { Chamber, SelectResult } from './sparql-client.js';
+
+type Row = SelectResult['rows'][number];
+const url = z
+  .string()
+  .refine((value) => /^https?:$/u.test(URL.parse(value)?.protocol ?? ''))
+  .describe('Published HTTP or HTTPS URL.');
+const cameraTermBase = `${cameraGraph}legislatura.rdf/`;
+const dates = {
+  start_on: z.iso.date().optional().describe('Published start date.'),
+  end_on: z.iso.date().optional().describe('Published end date.'),
+};
+
+export const memberIdentitySchema = z.strictObject({
+  member_id: z.string().describe('Canonical member ID.'),
+  alternate_member_id: z.string().optional().describe('Verified ID in the other chamber.'),
+  name: z.string().describe('Published member name.'),
+  photo_url: url.optional().describe('Official member photo.'),
+});
+const mandateSchema = z
+  .strictObject({
+    chamber: z.enum(['camera', 'senato']).describe('Mandate chamber.'),
+    legislature: legislatureSchema.describe('Published legislature.'),
+    key: z.string().describe('Stable mandate URI.'),
+    ...dates,
+    constituency: z.string().optional().describe('Published constituency.'),
+    region: z.string().optional().describe('Published election region.'),
+    election_type: z.string().optional().describe('Published election or mandate type.'),
+    end_reason: z.string().optional().describe('Published reason the mandate ended.'),
+  })
+  .describe('A parliamentary mandate held by the member.');
+export const membershipSchema = z
+  .strictObject({
+    chamber: z.enum(['camera', 'senato']).describe('Organization chamber.'),
+    legislature: legislatureSchema.describe('Published legislature.'),
+    key: z.string().describe('Chamber-qualified organization key.'),
+    name: z.string().describe('Organization name applicable during the membership.'),
+    role: z.string().optional().describe('Published membership role.'),
+    ...dates,
+  })
+  .describe('A dated membership in a parliamentary organization.');
+const governmentPostSchema = z
+  .strictObject({
+    key: z.string().describe('Government URI.'),
+    legislature: legislatureSchema.optional().describe('Published legislature.'),
+    role: z.string().optional().describe('Published government role.'),
+    ...dates,
+  })
+  .describe('A published government appointment.');
+export const memberProfileSchema = memberIdentitySchema.extend({
+  birth_date: z.iso.date().optional().describe('Published birth date.'),
+  birth_place: z.string().optional().describe('Published birthplace.'),
+  gender: z.string().optional().describe('Published gender value.'),
+  education: z.string().optional().describe('Separately identified education.'),
+  profession: z.string().optional().describe('Separately identified profession.'),
+  description: z.string().optional().describe('Published biographical description.'),
+  official_pages: z.array(url).describe('Published member and linked-data pages.'),
+  mandates: z.array(mandateSchema).describe('Published mandates in both chambers.'),
+  group_adhesions: z.array(membershipSchema).describe('Published group memberships.'),
+  committee_memberships: z.array(membershipSchema).describe('Published committee memberships.'),
+  government_posts: z
+    .array(governmentPostSchema)
+    .optional()
+    .describe('Government posts from the Camera.'),
+});
+export type MemberProfile = z.infer<typeof memberProfileSchema>;
+type Mandate = z.infer<typeof mandateSchema>;
+type Membership = z.infer<typeof membershipSchema>;
+
+const surname = { camera: 'foaf:surname', senato: 'foaf:lastName' } as const;
+export function memberNamePattern(chamber: Chamber): string {
+  return `?person foaf:firstName ?given; ${surname[chamber]} ?surname .`;
+}
+export function termSelector(chamber: Chamber, term: Legislature): string {
+  if (chamber === 'senato') {
+    return String(term === 'consulta_nazionale' ? -2 : term === 'costituente' ? -1 : term);
+  }
+  const slug =
+    typeof term === 'number'
+      ? `repubblica_${String(term).padStart(2, '0')}`
+      : term.startsWith('k')
+        ? `regno_${term.slice(1).padStart(2, '0')}`
+        : term;
+  return `<${cameraTermBase}${slug}>`;
+}
+function parseTerm(value: string | undefined): Legislature | undefined {
+  if (!value) return;
+  const slug = value.replace(cameraTermBase, '');
+  const kingdom = /^regno_0*(\d+)$/u.exec(slug);
+  const republic = /^(?:repubblica_)?(\d+)$/u.exec(slug);
+  return legislatureSchema.safeParse(
+    kingdom
+      ? `k${kingdom[1]}`
+      : republic
+        ? Number(republic[1])
+        : slug === '-1'
+          ? 'costituente'
+          : slug === '-2'
+            ? 'consulta_nazionale'
+            : slug,
+  ).data;
+}
+function date(value: string | undefined): string | undefined {
+  return value
+    ? z.iso.date().safeParse(value.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3')).data
+    : undefined;
+}
+function interval(row: Row) {
+  const start_on = date(row.start?.value);
+  const end_on = date(row.end?.value);
+  return { ...(start_on && { start_on }), ...(end_on && { end_on }) };
+}
+function pages(rows: Row[]): string[] {
+  return [
+    ...new Set(
+      rows.flatMap((row) => {
+        const page = url.safeParse(row.page?.value).data;
+        return page ? [page] : [];
+      }),
+    ),
+  ];
+}
+
+const cameraMandateDetails = `${cameraDeputy}
+  OPTIONAL { ?mandate ocd:startDate ?start }
+  OPTIONAL { ?mandate ocd:endDate ?end }
+  OPTIONAL { ?mandate ocd:motivoTermine ?reason }
+  OPTIONAL { ?mandate ocd:rif_elezione ?election .
+    OPTIONAL { ?election dc:coverage ?constituency }
+    OPTIONAL { ?election ocd:collegio ?district }
+    OPTIONAL { ?election ocd:tipoElezione ?electionType }
+  }
+  OPTIONAL { ?deputy dcterms:isReferencedBy ?page }`;
+const senateMandateDetails = `${senateMandate}
+  OPTIONAL { ?mandate osr:inizio ?start }
+  OPTIONAL { ?mandate osr:fine ?end }
+  OPTIONAL { ?mandate osr:tipoFineMandato ?reason }
+  OPTIONAL { ?mandate osr:tipoElezione ?elected }
+  OPTIONAL { ?mandate osr:tipoMandato ?electionType }
+  OPTIONAL { ?mandate osr:regioneElezione ?region }
+  OPTIONAL { ?mandate osr:collegioElezione ?constituency }`;
+
+const publishedTerms = {
+  camera: {
+    bio: `OPTIONAL { ?person bio:Birth ?birth . OPTIONAL { ?birth bio:date ?born } OPTIONAL { ?birth ocd:rif_luogo ?placeNode . ?placeNode rdfs:label ?place } }
+      OPTIONAL { ?person dc:description ?description }`,
+    group: `${cameraDeputy} ?deputy ocd:aderisce ?membership . ?membership ocd:rif_gruppoParlamentare ?org .
+      OPTIONAL { ?org dc:title ?name } OPTIONAL { ?membership rdfs:label ?label }
+      OPTIONAL { ?membership ocd:startDate ?start } OPTIONAL { ?membership ocd:endDate ?end }
+      OPTIONAL { ?membership dc:type ?role }`,
+    committee: `${cameraDeputy} ?deputy ocd:membro ?membership . ?membership ocd:rif_organo ?org .
+      OPTIONAL { ?org dc:title ?name } OPTIONAL { ?membership rdfs:label ?label }
+      OPTIONAL { ?membership ocd:startDate ?start } OPTIONAL { ?membership ocd:endDate ?end }
+      OPTIONAL { ?membership dc:type ?role }`,
+  },
+  senato: {
+    bio: `OPTIONAL { ?person osr:dataNascita ?born } OPTIONAL { ?person osr:cittaNascita ?place }
+      OPTIONAL { ?person osr:professione ?occupation . ?occupation rdfs:label ?profession }`,
+    group: `?person ocd:aderisce ?membership . ?membership osr:gruppo ?org .
+      OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start }
+      OPTIONAL { ?membership osr:fine ?end } OPTIONAL { ?membership osr:carica ?role }
+      OPTIONAL { ?membership rdfs:label ?label }`,
+    committee: `?person osr:afferisce ?membership . ?membership osr:commissione ?org .
+      OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start }
+      OPTIONAL { ?membership osr:fine ?end } OPTIONAL { ?membership osr:carica ?role }
+      OPTIONAL { ?membership rdfs:label ?label }`,
+  },
+};
+const senateTitles = `OPTIONAL { ?org osr:denominazione ?denomination . ?denomination osr:titolo ?name .
+  OPTIONAL { ?denomination osr:inizio ?nameStart } OPTIONAL { ?denomination osr:fine ?nameEnd }
+  FILTER((!BOUND(?start) || !BOUND(?nameEnd) || STR(?nameEnd) >= STR(?start)) &&
+    (!BOUND(?end) || !BOUND(?nameStart) || STR(?nameStart) <= STR(?end))) }`;
+const government = `?post a ocd:membroGoverno; ocd:rif_persona ?person; ocd:rif_governo ?org .
+  OPTIONAL { ?post ocd:incaricoGovernativo ?role } OPTIONAL { ?post ocd:rif_leg ?term }
+  OPTIONAL { ?post ocd:startDate ?start } OPTIONAL { ?post ocd:endDate ?end }`;
+
+function selectPeople(
+  chamber: Chamber,
+  ids: readonly MemberId[],
+  fields: string,
+  body: string,
+  signal: AbortSignal,
+) {
+  return memberRows(
+    chamber,
+    `SELECT DISTINCT ?person ${fields} ${chamber === 'camera' ? `FROM <${cameraGraph}>` : ''} WHERE {
+    ${chamber === 'camera' ? `VALUES ?person { ${memberValues(ids)} }` : senateMembers(ids)} ${body}
+  } ORDER BY ?person ${fields}`,
+    signal,
+  );
+}
+
+function dedupe<T>(rows: T[]): T[] {
+  return [...new Map(rows.map((row) => [JSON.stringify(row), row])).values()];
+}
+
+function memberships(chamber: Chamber, rows: Row[], mandates: Mandate[]): Membership[] {
+  return dedupe(
+    rows.flatMap((row) => {
+      const org = row.org?.value;
+      const name = row.name?.value ?? row.label?.value;
+      if (!org || !name || row.org?.type !== 'uri') return [];
+      const { start_on, end_on } = interval(row);
+      const term = parseTerm(row.term?.value);
+      const related = mandates.filter(
+        (mandate) =>
+          mandate.chamber === chamber &&
+          (!start_on || !mandate.end_on || mandate.end_on >= start_on) &&
+          (!end_on || !mandate.start_on || mandate.start_on <= end_on),
+      );
+      const terms =
+        term === undefined ? [...new Set(related.map(({ legislature }) => legislature))] : [term];
+      const role = row.role?.value;
+      return terms.map((legislature) => ({
+        chamber,
+        legislature,
+        key: `${chamber}:${org.slice(org.lastIndexOf('/') + 1)}`,
+        name: chamber === 'camera' ? name.replace(/ \(\d{2}\.\d{2}\.\d{4}$/u, '') : name,
+        ...(role && { role }),
+        ...interval(row),
+      }));
+    }),
+  );
+}
+
+/** Batch distinct timelines. Search requests skip the detailed-only collections. */
+export async function memberProfiles(
+  chamber: Chamber,
+  ids: readonly MemberId[],
+  detail: boolean,
+  signal: AbortSignal,
+) {
+  const profiles = new Map<string, MemberProfile>();
+  if (!ids.length) return profiles;
+  const terms = publishedTerms[chamber];
+  const bio = `${memberNamePattern(chamber)} OPTIONAL { ?person foaf:depiction ?photo } OPTIONAL { ?person foaf:gender ?gender } OPTIONAL { ?person foaf:homepage ?page } ${detail ? terms.bio : ''}`;
+  const fields = '?org ?term ?name ?label ?role ?start ?end';
+  const [identities, mandates, groups, committees, governmentPosts] = await Promise.all([
+    selectPeople(
+      chamber,
+      ids,
+      '?given ?surname ?photo ?gender ?page ?born ?place ?description ?profession',
+      bio,
+      signal,
+    ),
+    selectPeople(
+      chamber,
+      ids,
+      '?mandate ?term ?start ?end ?reason ?constituency ?district ?region ?electionType ?elected ?page',
+      chamber === 'camera' ? cameraMandateDetails : senateMandateDetails,
+      signal,
+    ),
+    selectPeople(
+      chamber,
+      ids,
+      fields,
+      `${terms.group} ${chamber === 'senato' ? senateTitles : ''}`,
+      signal,
+    ),
+    detail
+      ? selectPeople(
+          chamber,
+          ids,
+          fields,
+          `${terms.committee} ${chamber === 'senato' ? senateTitles : ''}`,
+          signal,
+        )
+      : [],
+    detail && chamber === 'camera'
+      ? selectPeople(chamber, ids, '?org ?term ?role ?start ?end', government, signal)
+      : [],
+  ]);
+  for (const id of ids) {
+    const belongs = (row: Row) => row.person?.value === id.uri;
+    const bios = identities.filter(belongs);
+    const identity = bios[0];
+    if (!identity?.given || !identity.surname) continue;
+    const ownMandates = mandates.filter(belongs);
+    const mandateRecords = dedupe(
+      ownMandates.flatMap((row): Mandate[] => {
+        const legislature = parseTerm(row.term?.value);
+        const key = row.mandate?.value;
+        if (legislature === undefined || !key || row.mandate?.type !== 'uri') return [];
+        const constituency = row.constituency?.value || row.district?.value;
+        const region = row.region?.value;
+        const election_type = row.elected?.value || row.electionType?.value;
+        const end_reason = row.reason?.value;
+        return [
+          {
+            chamber,
+            legislature,
+            key,
+            ...interval(row),
+            ...(constituency && { constituency }),
+            ...(region && { region }),
+            ...(election_type && { election_type }),
+            ...(end_reason && { end_reason }),
+          },
+        ];
+      }),
+    );
+    const photo_url = url.safeParse(identity.photo?.value).data;
+    const birth_date = date(identity.born?.value);
+    const birth_place = identity.place?.value;
+    const description = identity.description?.value;
+    const split =
+      description &&
+      /^(?<education>(?:Diplom[ai]|Laurea)\b[^;]+);\s*(?<profession>[^;]+)$/iu.exec(description)
+        ?.groups;
+    const education = split ? split.education : undefined;
+    const profession = identity.profession?.value || (split ? split.profession : undefined);
+    const gender = identity.gender?.value;
+    profiles.set(id.key, {
+      member_id: id.key,
+      name: `${identity.given.value} ${identity.surname.value}`,
+      ...(photo_url && { photo_url }),
+      ...(birth_date && { birth_date }),
+      ...(birth_place && { birth_place }),
+      ...(gender && { gender }),
+      ...(education && { education }),
+      ...(profession && { profession }),
+      ...(description && { description }),
+      official_pages: [
+        ...new Set([id.uri.replace(/^http:/u, 'https:'), ...pages(bios), ...pages(ownMandates)]),
+      ],
+      mandates: mandateRecords,
+      group_adhesions: memberships(chamber, groups.filter(belongs), mandateRecords),
+      committee_memberships: memberships(chamber, committees.filter(belongs), mandateRecords),
+      ...(detail &&
+        chamber === 'camera' && {
+          government_posts: dedupe(
+            governmentPosts.filter(belongs).flatMap((row) => {
+              const key = row.org?.value;
+              if (!key || row.org?.type !== 'uri') return [];
+              const legislature = parseTerm(row.term?.value);
+              const role = row.role?.value;
+              return [
+                {
+                  key,
+                  ...interval(row),
+                  ...(legislature !== undefined && { legislature }),
+                  ...(role && { role }),
+                },
+              ];
+            }),
+          ),
+        }),
+    });
+  }
+  return profiles;
+}
+
+/** Combine verified Camera and Senate profiles while retaining source-specific timelines. */
+export async function getMemberProfile(
+  ids: MemberIds,
+  signal: AbortSignal,
+): Promise<MemberProfile | null> {
+  const entries = await Promise.all(
+    [ids.camera, ids.senato].map(async (id) =>
+      id ? (await memberProfiles(id.chamber, [id], true, signal)).get(id.key) : undefined,
+    ),
+  );
+  const requested = entries[ids.requested.chamber === 'camera' ? 0 : 1];
+  if (!requested) return null;
+  const camera = entries[0];
+  const senato = entries[1];
+  if (!camera || !senato) return requested;
+  const combined = { ...senato, ...camera };
+  return {
+    ...combined,
+    member_id: camera.member_id,
+    alternate_member_id: parseMemberId(senato.member_id).key,
+    official_pages: [...new Set([...camera.official_pages, ...senato.official_pages])],
+    mandates: [...camera.mandates, ...senato.mandates],
+    group_adhesions: [...camera.group_adhesions, ...senato.group_adhesions],
+    committee_memberships: [...camera.committee_memberships, ...senato.committee_memberships],
+  };
+}

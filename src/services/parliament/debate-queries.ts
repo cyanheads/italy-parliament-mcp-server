@@ -1,0 +1,235 @@
+/** @fileoverview Select ordered debate roots and retrieve the associated source statements. */
+
+import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { z } from 'zod';
+import type { BillIdentity } from './bill-index.js';
+import { cameraLegislature } from './bill-query.js';
+import type { DebateInput } from './debate-schema.js';
+import { type Legislature, type MemberId, parseBillKey } from './identifiers.js';
+import { legislatures } from './reference-data.js';
+import { type Chamber, type RdfTerm, select } from './sparql-client.js';
+import { rdfLiteral, searchTerms } from './sparql-literal.js';
+
+const ocd = 'http://dati.camera.it/ocd/';
+const osr = 'http://dati.senato.it/';
+const graph = `FROM <${ocd}>`;
+const prefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<${osr}osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>`;
+const rootPrefixes = { camera: `${ocd}discussione.rdf/`, senato: `${osr}intervento/` };
+const dateSchema = z.union([z.literal(''), z.iso.date()]);
+export const debateAfter = z.strictObject({
+  date: dateSchema,
+  key: z.string().regex(/^(camera|senato):[\w.-]+$/u),
+});
+export type DebateAfter = z.infer<typeof debateAfter>;
+
+export type DebateBinding = Record<string, RdfTerm>;
+export interface DebateRoot {
+  chamber: Chamber;
+  id: string;
+  legislature: Legislature;
+  position: DebateAfter;
+  sitting: string;
+}
+
+export function invalidDebateData(chamber: Chamber): never {
+  throw serviceUnavailable(`The ${chamber} endpoint returned an invalid debate record.`, {
+    chamber,
+    reason: 'upstream_invalid_response',
+  });
+}
+
+function token(chamber: Chamber, uri: string, prefix: string) {
+  const id = uri.slice(prefix.length);
+  if (!uri.startsWith(prefix) || !/^[\w.-]+$/u.test(id)) invalidDebateData(chamber);
+  return id;
+}
+
+export function debateRecordKey(chamber: Chamber, uri: string, prefix: string) {
+  return `${chamber}:${token(chamber, uri, prefix)}`;
+}
+
+function billFilter(chamber: Chamber, bill?: BillIdentity) {
+  if (!bill) return '';
+  const phases = bill.phases.filter((phase) => phase.chamber === chamber);
+  if (!phases.length) return 'FILTER(false)';
+  if (chamber === 'camera') {
+    const ids = phases.flatMap(({ key }) => {
+      const uri = parseBillKey(key).uri;
+      return uri ? [`<${uri}>`] : [];
+    });
+    return `?debate ocd:rif_attoCamera ?selectedBill . FILTER(?selectedBill IN (${ids.join(', ')}))`;
+  }
+  const ids = phases.map(({ uri }) => `<${osr}ddl/${token('senato', uri, `${osr}ddl/`)}>`);
+  return `?root osr:oggetto/osr:relativoA ?selectedBill . FILTER(?selectedBill IN (${ids.join(', ')}))`;
+}
+
+function cameraPattern(
+  input: DebateInput,
+  term?: Legislature,
+  speaker?: MemberId,
+  sitting?: string,
+) {
+  const clauses = [
+    '?debate a ocd:dibattito ; ocd:rif_discussione ?root ; ocd:rif_leg ?term . ?root ocd:rif_seduta ?sitting .',
+    'OPTIONAL { ?sitting dc:date ?sittingDay } OPTIONAL { ?debate ocd:startDate ?debateDay }',
+    'BIND(COALESCE(STR(?sittingDay), STR(?debateDay), "") AS ?day)',
+  ];
+  if (term !== undefined) clauses.push(`FILTER(?term = <${cameraLegislature(term)}>)`);
+  if (sitting) clauses.push(`FILTER(?sitting = <${sitting}>)`);
+  if (speaker)
+    clauses.push(
+      '?root ocd:rif_intervento/ocd:rif_deputato ?selectedSpeaker .',
+      `FILTER(STRSTARTS(STR(?selectedSpeaker), ${rdfLiteral(`${ocd}deputato.rdf/d${speaker.id}_`)}))`,
+    );
+  if (input.query) {
+    clauses.push('?root dc:title ?searchTitle .');
+    for (const term of searchTerms(input.query))
+      clauses.push(`FILTER(CONTAINS(LCASE(STR(?searchTitle)), ${rdfLiteral(term)}))`);
+  }
+  return clauses.join(' ');
+}
+
+function senatePattern(term?: Legislature, speaker?: MemberId) {
+  return [
+    '?root a osr:Intervento ; osr:seduta ?sitting . ?sitting osr:legislatura ?term . OPTIONAL { ?sitting osr:dataSeduta ?day }',
+    speaker ? `<${speaker.uri}> osr:interviene ?root .` : '?speaker osr:interviene ?root .',
+    term === undefined ? '' : `FILTER(STR(?term) = ${rdfLiteral(String(term))})`,
+  ].join(' ');
+}
+
+/** Read one extra root per source for continuation, without expanding speakers or documents. */
+export async function selectDebateRoots(
+  chamber: Chamber,
+  input: DebateInput,
+  filters: { term?: Legislature; speaker?: MemberId; sitting?: string; bill?: BillIdentity },
+  after: DebateAfter | undefined,
+  limit: number,
+  signal: AbortSignal,
+): Promise<DebateRoot[]> {
+  const camera = chamber === 'camera';
+  const clauses = [
+    camera
+      ? cameraPattern(input, filters.term, filters.speaker, filters.sitting)
+      : senatePattern(filters.term, filters.speaker),
+    billFilter(chamber, filters.bill),
+  ];
+  const day = camera ? '?day' : 'COALESCE(STR(?day), "")';
+  const date = (iso: string) => rdfLiteral(camera ? iso.replaceAll('-', '') : iso);
+  if (input.date_from) clauses.push(`FILTER(${day} >= ${date(input.date_from)})`);
+  if (input.date_to) clauses.push(`FILTER(${day} != "" && ${day} <= ${date(input.date_to)})`);
+  if (after) {
+    const last = rdfLiteral(rootPrefixes[chamber] + after.key.slice(chamber.length + 1));
+    clauses.push(
+      `FILTER(${day} < ${date(after.date)} || (${day} = ${date(after.date)} && STR(?root) < ${last}))`,
+    );
+  }
+  const { rows } = await select(
+    chamber,
+    `${prefixes} SELECT DISTINCT ?root ?term ?sitting ?day ${camera ? graph : ''} WHERE { ${clauses.join(' ')} } ORDER BY DESC(${day}) DESC(STR(?root)) LIMIT ${limit}`,
+    signal,
+  );
+  return rows.map((row) => {
+    const id = row.root?.value;
+    const sitting = row.sitting?.value;
+    const rawTerm = row.term?.value;
+    if (!id || !sitting || !rawTerm) invalidDebateData(chamber);
+    const legislature = legislatures.find(
+      ({ legislature }) =>
+        rawTerm === (camera ? cameraLegislature(legislature) : String(legislature)),
+    )?.legislature;
+    const rawDate = row.day?.value ?? '';
+    const normalized = dateSchema.safeParse(
+      rawDate.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3'),
+    );
+    if (legislature === undefined || !normalized.success) invalidDebateData(chamber);
+    return {
+      chamber,
+      id,
+      legislature,
+      sitting,
+      position: { date: normalized.data, key: debateRecordKey(chamber, id, rootPrefixes[chamber]) },
+    };
+  });
+}
+
+/** Read statements for emitted roots only. Senate GET batches stay within the URL budget. */
+export function debateDetails(chamber: Chamber, roots: DebateRoot[], signal: AbortSignal) {
+  const ids = roots.map(({ id }) => `<${id}>`).join(', ');
+  if (chamber === 'senato')
+    return select(
+      chamber,
+      `${prefixes}
+    SELECT DISTINCT ?root ?number ?senator ?name ?agenda ?agendaTitle ?phase ?phaseTerm WHERE {
+      FILTER(?root IN (${ids}))
+      ?root osr:seduta ?sitting . ?senator osr:interviene ?root .
+      OPTIONAL { ?sitting osr:numeroSeduta ?number }
+      OPTIONAL { ?senator rdfs:label ?name }
+      OPTIONAL {
+        ?root osr:oggetto ?agenda .
+        OPTIONAL { ?agenda rdfs:label ?agendaTitle }
+        OPTIONAL { ?agenda osr:relativoA ?ddl . ?ddl osr:fase ?phase ; osr:legislatura ?phaseTerm }
+      }
+    }`,
+      signal,
+    );
+  return select(
+    chamber,
+    `${prefixes} SELECT DISTINCT ?root ?kind ?value ${graph} WHERE {
+    FILTER(?root IN (${ids}))
+    { ?root dc:title ?value . BIND("title" AS ?kind) }
+    UNION { ?debate ocd:rif_discussione ?root ; ocd:rif_attoCamera ?value . BIND("bill" AS ?kind) }
+    UNION { ?root dc:relation ?value . BIND("discussion_link" AS ?kind) }
+    UNION {
+      ?root ocd:rif_seduta ?sitting . ?sitting ?predicate ?value .
+      FILTER(?predicate IN (dc:identifier, ocd:rif_organo) || REGEX(STR(?value), "^https?://([^/]+[.])?camera[.]it/","i"))
+      BIND(IF(?predicate = dc:identifier, "number", IF(?predicate = ocd:rif_organo, "committee", "sitting_link")) AS ?kind)
+    }
+  }`,
+    signal,
+  );
+}
+
+/** Page Camera interventions by parent and intervention IRI, retaining every published identity and link. */
+export async function cameraInterventions(roots: DebateRoot[], signal: AbortSignal) {
+  const ids = roots.map(({ id }) => `<${id}>`).join(', ');
+  const rows: DebateBinding[] = [];
+  let after = '';
+  const pageSize = 500;
+  for (;;) {
+    const page = await select(
+      'camera',
+      `${prefixes}
+      SELECT DISTINCT ?root ?intervention ?deputy ?government ?title ?url ?first ?last ?governmentName ${graph} WHERE {
+        { SELECT DISTINCT ?root ?intervention WHERE {
+          ?root ocd:rif_intervento ?intervention . FILTER(?root IN (${ids}))
+          ${after && `FILTER(CONCAT(STR(?root), "|", STR(?intervention)) > ${rdfLiteral(after)})`}
+        } ORDER BY ASC(CONCAT(STR(?root), "|", STR(?intervention))) LIMIT ${pageSize} }
+        OPTIONAL {
+          ?intervention ocd:rif_deputato ?deputy .
+          OPTIONAL { ?deputy foaf:firstName ?first ; foaf:surname ?last }
+        }
+        OPTIONAL {
+          ?intervention ocd:rif_membroGoverno ?government .
+          OPTIONAL { ?government rdfs:label ?governmentName }
+        }
+        OPTIONAL { ?intervention dc:title ?title }
+        OPTIONAL { ?intervention dc:relation ?url }
+      }
+      ORDER BY ASC(CONCAT(STR(?root), "|", STR(?intervention)))`,
+      signal,
+    );
+    if (page.rows.length === 0) return rows;
+    if (page.rows.length === 10_000) invalidDebateData('camera');
+    rows.push(...page.rows);
+    const last = page.rows.at(-1);
+    if (!last?.root || !last.intervention) invalidDebateData('camera');
+    const next = `${last.root.value}|${last.intervention.value}`;
+    if (next <= after) invalidDebateData('camera');
+    if (
+      new Set(page.rows.map((row) => `${row.root?.value}|${row.intervention?.value}`)).size <
+      pageSize
+    )
+      return rows;
+    after = next;
+  }
+}

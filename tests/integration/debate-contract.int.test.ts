@@ -1,0 +1,290 @@
+/** @fileoverview Debate searches and hydration at the SPARQL transport boundary. */
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, expect, it, vi } from 'vitest';
+import { searchDebatesTool } from '@/mcp-server/tools/definitions/search-debates.tool.js';
+import {
+  camera,
+  continuation,
+  expectParity,
+  installSparqlFixture,
+  literal,
+  resultText,
+  senate,
+  uri,
+} from './parliament-contract-fixture.js';
+
+afterEach(() => vi.unstubAllGlobals());
+
+it('keeps bill index lookups separate from completed debate coverage across pages', async () => {
+  const iter = `${senate}iterDdl/55686`;
+  const cameraBill = `${camera}attocamera.rdf/ac19_3189`;
+  const senateBill = `${senate}ddl/60495`;
+  const newer = `${camera}discussione.rdf/dis100_19`;
+  const older = `${camera}discussione.rdf/dis099_19`;
+  const cameraRoot = (id: string) => ({
+    root: uri(id),
+    sitting: uri(`${camera}seduta.rdf/s19_742`),
+    term: uri(`${camera}legislatura.rdf/repubblica_19`),
+    day: literal('20261110'),
+  });
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') {
+      if (query.includes('?stepMatched')) return [{ root: uri(iter), term: literal('19') }];
+      if (query.includes('?orderRead ?key ?title'))
+        return [
+          {
+            root: uri(iter),
+            phase: uri(senateBill),
+            orderRead: literal('1'),
+            key: literal('S.2054'),
+            title: literal('Scuola'),
+          },
+          {
+            root: uri(iter),
+            phase: uri(`${senate}ddl/60612`),
+            orderRead: literal('2'),
+            key: literal('C.3189'),
+            title: literal('Scuola'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?root ?term ?sitting')) {
+        expect(query).toContain(`?selectedBill IN (<${senateBill}>)`);
+        return [
+          {
+            root: uri(`${senate}intervento/int_aula-100-200-1`),
+            sitting: uri(`${senate}sedutaassemblea/100`),
+            term: literal('19'),
+            day: literal('2026-11-11'),
+          },
+        ];
+      }
+      if (query.includes('SELECT DISTINCT ?root ?number'))
+        return new Response('Upstream offline', { status: 404 });
+    } else {
+      if (query.includes('SELECT DISTINCT ?root ?term ?sitting')) {
+        expect(query).toContain(`?selectedBill IN (<${cameraBill}>)`);
+        if (query.includes(`STR(?root) < "${newer}"`)) return [cameraRoot(older)];
+        return [cameraRoot(newer), cameraRoot(older)];
+      }
+      if (query.includes('SELECT DISTINCT ?root ?kind')) {
+        const root = uri(query.includes(newer) ? newer : older);
+        return [
+          { root, kind: literal('title'), value: literal('Scuola') },
+          { root, kind: literal('bill'), value: uri(cameraBill) },
+        ];
+      }
+      if (query.includes('SELECT DISTINCT ?root ?intervention ?deputy')) return [];
+    }
+    throw new Error(`Unexpected debate request ${query}`);
+  });
+  const input = { bill_key: '19:C.3189', limit: 1 };
+  const first = expectParity(await runToolContract(searchDebatesTool, input));
+  const partial = {
+    code: 'partial_source_coverage',
+    chamber: 'senato',
+    reason: 'upstream_unavailable',
+  };
+  expect(first).toMatchObject({
+    items: [{ key: 'camera:dis100_19', bill_key: '19:C.3189' }],
+    sources: [expect.objectContaining({ chamber: 'camera' })],
+    notices: expect.arrayContaining([expect.objectContaining(partial)]),
+  });
+  const pageTwoStart = requests.length;
+  const next = expectParity(
+    await runToolContract(searchDebatesTool, { ...input, cursor: continuation(first) }),
+  );
+  expect(next).toMatchObject({
+    items: [{ key: 'camera:dis099_19', bill_key: '19:C.3189' }],
+    sources: [expect.objectContaining({ chamber: 'camera' })],
+    notices: expect.arrayContaining([expect.objectContaining(partial)]),
+    next_cursor: null,
+  });
+  expect(
+    requests
+      .slice(pageTwoStart)
+      .filter(({ chamber, query }) => chamber === 'senato' && query.includes('intervento')),
+  ).toEqual([]);
+});
+
+it('retains every speaker in matching Camera discussions across nested pages', async () => {
+  const rootId = `${camera}discussione.rdf/d19_753_02`;
+  const olderId = `${camera}discussione.rdf/d19_753_01`;
+  const sitting = `${camera}seduta.rdf/s19_753`;
+  const bill = `${camera}attocamera.rdf/ac19_3189`;
+  const transcript = 'https://www.camera.it/leg19/steno/stenografico.pdf';
+  const speech = (index: number) => `${camera}intervento.rdf/i${String(index).padStart(3, '0')}`;
+  const rootRow = (id: string) => ({
+    root: uri(id),
+    sitting: uri(sitting),
+    day: literal('20260909'),
+    term: uri(`${camera}legislatura.rdf/repubblica_19`),
+  });
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('camera');
+    if (query.includes('SELECT DISTINCT ?root ?term')) {
+      expect(query).toContain('ocd:rif_intervento/ocd:rif_deputato ?selectedSpeaker');
+      expect(query).toContain('deputato.rdf/d301558_');
+      expect(query).toContain('FILTER(CONTAINS(LCASE(STR(?searchTitle)), "scuola"))');
+      expect(query).toContain(`FILTER(?sitting = <${sitting}>)`);
+      if (query.includes(`STR(?root) < "${rootId}"`)) return [rootRow(olderId)];
+      return [rootRow(rootId), rootRow(olderId)];
+    }
+    const id = query.includes(`<${rootId}>`) ? rootId : olderId;
+    const detail = (kind: string, value: ReturnType<typeof uri>) => ({
+      root: uri(id),
+      kind: literal(kind),
+      value,
+    });
+    if (query.includes('SELECT DISTINCT ?root ?kind'))
+      return [
+        detail('title', literal(id === rootId ? 'Interventi sulla scuola' : 'Scuola e ricerca')),
+        detail('sitting_link', uri(transcript)),
+        detail('bill', uri(bill)),
+      ];
+    if (query.includes('SELECT DISTINCT ?root ?intervention ?deputy')) {
+      expect(query).not.toContain('?selectedSpeaker');
+      if (id === olderId) return [];
+      if (query.includes(`"${rootId}|${speech(499)}"`))
+        return [
+          {
+            root: uri(id),
+            intervention: uri(speech(500)),
+            government: uri(`${camera}membroGoverno.rdf/g19_1`),
+            title: literal('Intervento di Lucia Bianchi'),
+          },
+        ];
+      return Array.from({ length: 500 }, (_, index) => ({
+        root: uri(id),
+        intervention: uri(speech(index)),
+        deputy: uri(`${camera}deputato.rdf/d301558_19`),
+        title: literal('Intervento di Ada Rossi'),
+      }));
+    }
+    throw new Error(`Unexpected debate request ${query}`);
+  });
+  const input = {
+    speaker_id: 'camera:301558',
+    sitting_key: 'camera:s19_753',
+    limit: 1,
+    query: 'Scuola',
+  };
+  const first = await runToolContract(searchDebatesTool, input);
+  expect(expectParity(first)).toMatchObject({
+    items: [
+      {
+        key: 'camera:d19_753_02',
+        chamber: 'camera',
+        legislature: 19,
+        bill_key: '19:C.3189',
+        title: 'Interventi sulla scuola',
+        sitting: {
+          key: 'camera:s19_753',
+          date: '2026-09-09',
+          number: '753',
+          body: 'aula',
+          links: [{ kind: 'pdf', url: transcript }],
+        },
+        speakers: expect.arrayContaining([
+          {
+            kind: 'deputy',
+            name: 'Ada Rossi',
+            member_id: 'camera:301558',
+            intervention_id: speech(0),
+          },
+          { kind: 'government_member', name: 'Lucia Bianchi', intervention_id: speech(500) },
+        ]),
+      },
+    ],
+    next_cursor: expect.any(String),
+    notices: expect.arrayContaining([expect.objectContaining({ code: 'camera_debate_filters' })]),
+  });
+  expect(first.structuredContent).toHaveProperty('items.0.speakers.length', 501);
+  expect(
+    requests.filter(({ query }) => query.includes('SELECT DISTINCT ?root ?intervention ?deputy')),
+  ).toHaveLength(2);
+  expect(
+    requests.filter(({ query }) => query.includes('SELECT DISTINCT ?root ?kind'))[0]?.query,
+  ).not.toContain(olderId);
+  const cursor = searchDebatesTool.output.parse(first.structuredContent).next_cursor ?? undefined;
+  const next = await runToolContract(searchDebatesTool, { ...input, cursor });
+  expect(expectParity(next)).toMatchObject({
+    items: [{ key: 'camera:d19_753_01', speakers: [] }],
+    next_cursor: null,
+  });
+  const count = requests.length;
+  const invalid = await runToolContract(searchDebatesTool, { ...input, query: 'Sanità', cursor });
+  expect(invalid.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_cursor' } },
+  });
+  expect(resultText(invalid)).toContain('next_cursor');
+  expect(requests).toHaveLength(count);
+});
+
+it('returns a Senate intervention with published agenda and an omitted speaker name', async () => {
+  const root = uri(`${senate}intervento/19-481-10`);
+  const sitting = uri(`${senate}sedutaassemblea/19-481`);
+  installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    if (query.includes('SELECT DISTINCT ?root ?term'))
+      return [{ root, sitting, term: literal('19'), day: literal('2026-09-09') }];
+    if (query.includes('SELECT DISTINCT ?root ?number'))
+      return [
+        {
+          root,
+          number: literal('481'),
+          senator: uri(`${senate}senatore/4512`),
+          agenda: uri(`${senate}oggettotrattazione/19-481-1`),
+          agendaTitle: literal('Discussione generale'),
+          phase: literal('S.2066'),
+          phaseTerm: literal('19'),
+        },
+      ];
+    throw new Error(`Unexpected Senate debate request ${query}`);
+  });
+  const result = await runToolContract(searchDebatesTool, { chamber: 'senato', legislature: 19 });
+  expect(expectParity(result)).toMatchObject({
+    items: [
+      {
+        key: 'senato:19-481-10',
+        chamber: 'senato',
+        senator: { member_id: 'senato:4512' },
+        agenda_item: { key: 'senato:19-481-1', title: 'Discussione generale' },
+        bill_key: '19:S.2066',
+        sitting: {
+          key: 'senato:19-481',
+          number: '481',
+          body: 'aula',
+          date: '2026-09-09',
+          links: [],
+        },
+      },
+    ],
+    next_cursor: null,
+  });
+  expect(result.structuredContent).not.toHaveProperty('items.0.senator.name');
+});
+
+it('reports known Camera debate gaps and rejects Senate title filters before HTTP', async () => {
+  const requests = installSparqlFixture(() => []);
+  const empty = await runToolContract(searchDebatesTool, {
+    chamber: 'camera',
+    legislature: 13,
+    limit: 101,
+  });
+  expect(expectParity(empty)).toMatchObject({
+    items: [],
+    limit_applied: 100,
+    next_cursor: null,
+    notices: expect.arrayContaining([
+      expect.objectContaining({ code: 'limit_clamped' }),
+      expect.objectContaining({ code: 'camera_debate_gap', reference_topic: 'legislatures' }),
+      expect.objectContaining({ code: 'empty_results' }),
+    ]),
+  });
+  const invalid = await runToolContract(searchDebatesTool, { chamber: 'senato', query: 'Scuola' });
+  expect(invalid.structuredContent).toMatchObject({
+    error: { data: { field: 'chamber', reason: 'invalid_selector' } },
+  });
+  expect(resultText(invalid)).toContain('Only Camera supports');
+  expect(requests).toHaveLength(0);
+});

@@ -1,0 +1,255 @@
+/** @fileoverview Hydrate selected parliamentary vote records and their published associations. */
+
+import { z } from 'zod';
+import { type MemberId, parseBillKey, parseMemberId, type VoteKey } from './identifiers.js';
+import type { Notice } from './pagination.js';
+import type { Chamber } from './sparql-client.js';
+import {
+  type Binding,
+  billFromLabel,
+  billLinkPattern,
+  invalidVoteData,
+  isoDate,
+  kindFlags,
+  kindLabels,
+  positionFromRow,
+  selectedMemberPositions,
+  voteSelect,
+  voteSet,
+} from './vote-queries.js';
+import { type VoteRow, voteKinds } from './vote-schema.js';
+
+const dc = 'http://purl.org/dc/elements/1.1/';
+const rdfs = 'http://www.w3.org/2000/01/rdf-schema#';
+const ocd = 'http://dati.camera.it/ocd/';
+const osr = 'http://dati.senato.it/osr/';
+const tallyProperties = {
+  present: 'presenti',
+  voting: 'votanti',
+  majority: 'maggioranza',
+  quorum: 'numeroLegale',
+  for: 'favorevoli',
+  against: 'contrari',
+  abstained: 'astenuti',
+} as const;
+const detailProperties = {
+  camera: [
+    'dc:title',
+    'dc:description',
+    'dc:date',
+    'ocd:rif_seduta',
+    'ocd:rif_assemblea',
+    'ocd:presiedutaDa',
+    'ocd:approvato',
+    ...Object.values(kindFlags).map((field) => `ocd:${field}`),
+    ...Object.values(tallyProperties).map((field) => `ocd:${field}`),
+  ],
+  senato: [
+    'rdfs:label',
+    'osr:seduta',
+    'osr:numero',
+    'osr:esito',
+    'osr:presidente',
+    ...Object.values(tallyProperties).map((field) => `osr:${field}`),
+  ],
+};
+
+type MemberPosition = NonNullable<ReturnType<typeof positionFromRow>>;
+type VoteWithPosition = VoteRow & Partial<MemberPosition>;
+type HydratedVote = {
+  row: VoteWithPosition;
+  presiding?: MemberId;
+  sittingGap: boolean;
+};
+
+function existsFlag(value: string | undefined) {
+  return value === '1' || value === 'true';
+}
+
+function normalizeVote(
+  vote: VoteKey,
+  metadata: Binding[],
+  links: Binding[],
+  positions: Binding[],
+): HydratedVote {
+  const { chamber, legislature, key } = vote;
+  const camera = chamber === 'camera';
+  const values = new Map(
+    metadata.flatMap((row) =>
+      row.property && row.value ? [[row.property.value, row.value.value]] : [],
+    ),
+  );
+  const label = values.get(camera ? `${dc}title` : `${rdfs}label`);
+  const description = values.get(`${dc}description`);
+  const sittingUrl = values.get(camera ? `${ocd}rif_seduta` : `${osr}seduta`);
+  const sittingMetadata = metadata.find((entry) => entry.value?.value === sittingUrl);
+  const rawDate = camera ? values.get(`${dc}date`) : sittingMetadata?.sittingDate?.value;
+  const date = rawDate === undefined ? undefined : z.iso.date().safeParse(isoDate(rawDate)).data;
+  if (rawDate && !date) throw invalidVoteData(chamber);
+  const sittingNumber = sittingMetadata?.sittingNumber?.value;
+  const sitting = sittingUrl
+    ? {
+        key: `${chamber}:${sittingUrl.slice(sittingUrl.lastIndexOf('/') + 1)}`,
+        url: sittingUrl,
+        ...(sittingNumber === undefined ? {} : { number: sittingNumber }),
+        ...((
+          camera
+            ? values.has(`${ocd}rif_assemblea`)
+            : sittingUrl.startsWith('http://dati.senato.it/sedutaassemblea/')
+        )
+          ? { body: 'aula' as const }
+          : {}),
+      }
+    : undefined;
+  const tally: VoteRow['tally'] = {};
+  for (const [field, predicate] of Object.entries(tallyProperties)) {
+    const value = values.get(`${camera ? ocd : osr}${predicate}`);
+    if (value === undefined) continue;
+    const count = Number(value);
+    if (!/^\d+$/u.test(value) || !Number.isSafeInteger(count)) throw invalidVoteData(chamber);
+    tally[field as keyof VoteRow['tally']] = count;
+  }
+  const rawOutcome = values.get(camera ? `${ocd}approvato` : `${osr}esito`);
+  let outcome = rawOutcome;
+  if (rawOutcome !== undefined) {
+    if (camera ? existsFlag(rawOutcome) : rawOutcome === 'approvato') outcome = 'approved';
+    else if (camera ? ['0', 'false'].includes(rawOutcome) : rawOutcome === 'respinto')
+      outcome = 'rejected';
+  }
+  const kinds = voteKinds.filter((kind) =>
+    camera
+      ? existsFlag(values.get(`${ocd}${kindFlags[kind]}`))
+      : new RegExp(kindLabels[kind], 'iu').test(label ?? ''),
+  );
+  const matchingLinks = new Set<string>();
+  for (const link of links) {
+    if (camera && link.linked?.value.startsWith(`${ocd}attocamera.rdf/`)) {
+      const phase = parseBillKey(link.linked.value);
+      if (phase.key) matchingLinks.add(phase.key);
+    } else if (!camera && link.phase?.value && link.phaseTerm?.value === String(legislature)) {
+      const phase = parseBillKey(`${legislature}:${link.phase.value}`);
+      if (phase.key) matchingLinks.add(phase.key);
+    }
+  }
+  const linked = [...matchingLinks][0];
+  const parsed =
+    matchingLinks.size === 0
+      ? billFromLabel(chamber, legislature, camera ? description : label)
+      : undefined;
+  const bill =
+    matchingLinks.size === 1 && linked
+      ? { key: linked, basis: camera ? ('linked' as const) : ('agenda_item' as const) }
+      : parsed
+        ? { key: parsed, basis: 'parsed' as const }
+        : undefined;
+  const presidingUri = values.get(camera ? `${ocd}presiedutaDa` : `${osr}presidente`);
+  const memberPosition =
+    positions.length === 1 && positions[0] ? positionFromRow(chamber, positions[0]) : undefined;
+  if (positions.length > 1) throw invalidVoteData(chamber);
+  return {
+    row: {
+      key,
+      chamber,
+      legislature,
+      tally,
+      kinds,
+      number: values.get(`${osr}numero`) ?? vote.id.split(camera ? '_' : '-').at(-1) ?? vote.id,
+      kind_basis: camera ? 'flags' : 'label',
+      ...(date === undefined ? {} : { date }),
+      ...(sitting === undefined ? {} : { sitting }),
+      ...(label === undefined ? {} : { label }),
+      ...(description === undefined ? {} : { description }),
+      ...(outcome === undefined ? {} : { outcome }),
+      ...(bill === undefined ? {} : { bill }),
+      ...memberPosition,
+    },
+    ...(presidingUri === undefined ? {} : { presiding: parseMemberId(presidingUri) }),
+    sittingGap:
+      sittingUrl !== undefined &&
+      !sittingMetadata?.sittingType &&
+      !sittingMetadata?.sittingNumber &&
+      !sittingMetadata?.sittingDate,
+  };
+}
+
+function details(chamber: Chamber, votes: readonly VoteKey[], signal: AbortSignal) {
+  const camera = chamber === 'camera';
+  const sittingPredicate = camera ? 'ocd:rif_seduta' : 'osr:seduta';
+  return voteSelect(
+    chamber,
+    'DISTINCT ?v ?property ?value ?sittingType ?sittingNumber ?sittingDate',
+    `
+    ?v a ${camera ? 'ocd:votazione' : 'osr:Votazione'} .
+    ${voteSet(votes)}
+    OPTIONAL {
+      ?v ?property ?value . FILTER(?property IN (${detailProperties[chamber].join(', ')}))
+      OPTIONAL {
+        FILTER(?property = ${sittingPredicate})
+        OPTIONAL { ?value a ?sittingType }
+        OPTIONAL { ?value ${camera ? 'dc:identifier' : 'osr:numero'} ?sittingNumber }
+        OPTIONAL { ?value ${camera ? 'dc:date' : 'osr:dataSeduta'} ?sittingDate }
+      }
+    }`,
+    signal,
+  );
+}
+
+function byVote(chamber: Chamber, requested: ReadonlySet<string>, rows: Binding[]) {
+  const grouped = new Map<string, Binding[]>();
+  for (const row of rows) {
+    const identity = row.v;
+    if (identity?.type !== 'uri' || !requested.has(identity.value)) throw invalidVoteData(chamber);
+    const uri = identity.value;
+    const current = grouped.get(uri) ?? [];
+    current.push(row);
+    grouped.set(uri, current);
+  }
+  return grouped;
+}
+
+/** Hydrate emitted votes in small batches to stay within the Senate GET URL budget. */
+export async function hydrateVotes(
+  chamber: Chamber,
+  votes: readonly VoteKey[],
+  member: MemberId | undefined,
+  signal: AbortSignal,
+): Promise<HydratedVote[]> {
+  const results: HydratedVote[] = [];
+  const size = chamber === 'camera' ? 100 : 35;
+  for (let start = 0; start < votes.length; start += size) {
+    const batch = votes.slice(start, start + size);
+    const requested = new Set(batch.map(({ uri }) => uri));
+    const [metadata, bills, positions] = await Promise.all([
+      details(chamber, batch, signal),
+      voteSelect(
+        chamber,
+        'DISTINCT ?v ?linked ?phase ?phaseTerm',
+        `${billLinkPattern(chamber)} ${voteSet(batch)}`,
+        signal,
+      ),
+      member && batch[0]
+        ? selectedMemberPositions(chamber, batch, member, batch[0].legislature, signal)
+        : undefined,
+    ]);
+    const values = byVote(chamber, requested, metadata.rows);
+    const links = byVote(chamber, requested, bills.rows);
+    const ballots = byVote(chamber, requested, positions?.rows ?? []);
+    for (const vote of batch) {
+      const record = values.get(vote.uri);
+      if (!record) continue;
+      results.push(
+        normalizeVote(vote, record, links.get(vote.uri) ?? [], ballots.get(vote.uri) ?? []),
+      );
+    }
+  }
+  return results;
+}
+
+/** Add source limitations that are independent of a particular vote. */
+export function senateKindNotice(): Notice {
+  return {
+    code: 'senate_label_coverage',
+    message:
+      'Senate vote kinds are inferred from explicit Italian labels. Unlabelled votes and labels outside those patterns have no identified kind.',
+  };
+}

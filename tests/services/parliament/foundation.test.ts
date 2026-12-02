@@ -1,0 +1,257 @@
+/** @fileoverview Exercise parliamentary identifiers, keysets, and upstream source handling. */
+
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { readChambers } from '@/services/parliament/federation.js';
+import { parseBillKey, parseMemberId, parseVoteKey } from '@/services/parliament/identifiers.js';
+import { decodeCursor, encodeCursor, mergePages } from '@/services/parliament/pagination.js';
+import { select } from '@/services/parliament/sparql-client.js';
+
+const fetchFixture = vi.fn<typeof fetch>();
+const signal = new AbortController().signal;
+const query = 'SELECT ?id WHERE { ?id a <urn:example:Record> }';
+const senateTerm = { type: 'uri', value: 'http://dati.senato.it/ddl/59945' };
+
+function rows(...bindings: unknown[]) {
+  return Response.json({ head: { vars: ['id'] }, results: { bindings } });
+}
+
+describe('federated SPARQL reads', () => {
+  beforeEach(() => {
+    fetchFixture.mockReset();
+    fetchFixture.mockRejectedValue(new Error('Unexpected upstream call'));
+    vi.stubGlobal('fetch', fetchFixture);
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    [404, 'upstream_unavailable'],
+    [429, 'upstream_rate_limited'],
+    [502, 'upstream_timeout'],
+    [200, 'upstream_invalid_response'],
+  ])('degrades on first-page Camera HTTP %i as %s', async (status, reason) => {
+    fetchFixture.mockImplementation(async (url) =>
+      String(url).startsWith('https://dati.camera.it/')
+        ? new Response('{}', { status, headers: { 'content-type': 'application/json' } })
+        : rows({ id: senateTerm }),
+    );
+    const result = await readChambers(['camera', 'senato'], true, signal, (chamber) =>
+      select(chamber, query, signal, { ttlMs: 0 }),
+    );
+    expect(result.completed).toEqual([
+      { chamber: 'senato', value: { variables: ['id'], rows: [{ id: senateTerm }] } },
+    ]);
+    expect(result.notices).toEqual([
+      {
+        code: 'partial_source_coverage',
+        chamber: 'camera',
+        reason,
+        message: expect.stringContaining('restart without a cursor to retry both chambers'),
+      },
+    ]);
+    expect(fetchFixture).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the original source pinned across a keyset continuation and surfaces its failure', async () => {
+    fetchFixture.mockImplementation(async (url) =>
+      String(url).startsWith('https://dati.camera.it/')
+        ? new Response(null, { status: 404 })
+        : rows(),
+    );
+    const first = await readChambers(['camera', 'senato'], true, signal, (chamber) =>
+      select(chamber, query, signal, { ttlMs: 0 }),
+    );
+    expect(first.completed).toEqual([
+      { chamber: 'senato', value: { variables: ['id'], rows: [] } },
+    ]);
+    const pinned = first.completed.map(({ chamber }) => chamber);
+    fetchFixture.mockResolvedValueOnce(new Response(null, { status: 504 }));
+    await expect(
+      readChambers(pinned, false, signal, (chamber) =>
+        select(chamber, `${query} ORDER BY ?id LIMIT 2`, signal, { ttlMs: 0 }),
+      ),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { chamber: 'senato', reason: 'upstream_timeout' },
+    });
+    expect(fetchFixture).toHaveBeenCalledTimes(3);
+    expect(String(fetchFixture.mock.calls[2]?.[0])).toMatch(/^https:\/\/dati\.senato\.it\//u);
+  });
+
+  it('surfaces a generated template failure even when the other chamber succeeded', async () => {
+    fetchFixture.mockImplementation(async (url) =>
+      String(url).startsWith('https://dati.camera.it/')
+        ? new Response('Virtuoso 37000 Error SP030 confidential source text', {
+            status: 400,
+            headers: { 'content-type': 'text/plain' },
+          })
+        : rows({ id: senateTerm }),
+    );
+    await expect(
+      readChambers(['camera', 'senato'], true, signal, (chamber) =>
+        select(chamber, query, signal, { ttlMs: 0 }),
+      ),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.InternalError,
+      message: 'The camera SPARQL endpoint refused the query. Virtuoso SP030 syntax error.',
+      data: { chamber: 'camera', reason: 'template_error' },
+    });
+  });
+
+  it('cancels an in-flight request and leaves that query uncached', async () => {
+    const caller = new AbortController();
+    const started = Promise.withResolvers<AbortSignal>();
+    fetchFixture.mockImplementationOnce(async (_url, init) => {
+      const requestSignal = init?.signal;
+      if (!requestSignal) throw new Error('Fetch did not receive a cancellation signal');
+      const pending = Promise.withResolvers<Response>();
+      requestSignal.addEventListener('abort', () => pending.reject(requestSignal.reason), {
+        once: true,
+      });
+      started.resolve(requestSignal);
+      return pending.promise;
+    });
+    const cachedQuery = `${query} LIMIT 11`;
+    const pending = select('camera', cachedQuery, caller.signal);
+    const requestSignal = await started.promise;
+    const outcome = expect(pending).rejects.toMatchObject({
+      code: JsonRpcErrorCode.RequestCancelled,
+      message: 'The SPARQL request was cancelled.',
+    });
+    caller.abort();
+    await outcome;
+    expect(requestSignal.aborted).toBe(true);
+    fetchFixture.mockResolvedValueOnce(rows({ id: senateTerm }));
+    await expect(select('camera', cachedQuery, signal)).resolves.toEqual({
+      variables: ['id'],
+      rows: [{ id: senateTerm }],
+    });
+    await expect(select('camera', cachedQuery, signal)).resolves.toEqual({
+      variables: ['id'],
+      rows: [{ id: senateTerm }],
+    });
+    expect(fetchFixture).toHaveBeenCalledTimes(2);
+  });
+
+  it('honors a zero-second Retry-After on 503 without retrying a 429', async () => {
+    fetchFixture.mockResolvedValueOnce(
+      new Response(null, { status: 503, headers: { 'retry-after': '0' } }),
+    );
+    fetchFixture.mockResolvedValueOnce(rows());
+    fetchFixture.mockResolvedValueOnce(
+      new Response(null, { status: 429, headers: { 'retry-after': '15' } }),
+    );
+    await expect(select('senato', query, signal, { ttlMs: 0 })).resolves.toEqual({
+      variables: ['id'],
+      rows: [],
+    });
+    await expect(select('senato', query, signal, { ttlMs: 0 })).rejects.toMatchObject({
+      code: JsonRpcErrorCode.RateLimited,
+      data: { chamber: 'senato', reason: 'upstream_rate_limited', retryAfter: 15 },
+    });
+    expect(fetchFixture).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('shared keysets and identifiers', () => {
+  it('merges across sources and continues after the last emitted ordering tuple', () => {
+    const camera = [
+      ['2026-11-30', 'camera:4'],
+      ['2026-11-28', 'camera:2'],
+      ['2026-11-27', 'camera:1'],
+    ];
+    const senato = [
+      ['2026-11-30', 'senato:5'],
+      ['2026-11-29', 'senato:3'],
+    ];
+    const compare = (left: string[], right: string[]) =>
+      right.join('/').localeCompare(left.join('/'));
+    const filters = { chamber: 'both', range: { from: '2026-11-01', to: '2026-11-30' } };
+    const first = mergePages([camera, senato], compare, 2);
+    expect(first).toEqual({
+      items: [
+        ['2026-11-30', 'senato:5'],
+        ['2026-11-30', 'camera:4'],
+      ],
+      hasMore: true,
+    });
+    const cursor = encodeCursor('itparl_search_bills', filters, first.items.at(-1));
+    const afterSchema = z.tuple([z.iso.date(), z.string().min(1)]);
+    const after = decodeCursor(
+      cursor,
+      'itparl_search_bills',
+      {
+        range: { to: '2026-11-30', from: '2026-11-01' },
+        chamber: 'both',
+      },
+      afterSchema,
+    );
+    expect(after).toEqual(['2026-11-30', 'camera:4']);
+    const next = mergePages(
+      [camera, senato].map((page) => page.filter((item) => compare(item, after) > 0)),
+      compare,
+      3,
+    );
+    expect(next).toEqual({
+      items: [
+        ['2026-11-29', 'senato:3'],
+        ['2026-11-28', 'camera:2'],
+        ['2026-11-27', 'camera:1'],
+      ],
+      hasMore: false,
+    });
+    expect(() =>
+      decodeCursor(cursor, 'itparl_search_bills', { chamber: 'senato' }, afterSchema),
+    ).toThrow(
+      expect.objectContaining({
+        data: expect.objectContaining({ reason: 'invalid_cursor', field: 'cursor' }),
+      }),
+    );
+    expect(() => decodeCursor(cursor, 'itparl_search_votes', filters, afterSchema)).toThrow(
+      expect.objectContaining({ data: expect.objectContaining({ reason: 'invalid_cursor' }) }),
+    );
+    expect(() =>
+      decodeCursor(
+        encodeCursor('itparl_search_bills', filters, [1]),
+        'itparl_search_bills',
+        filters,
+        afterSchema,
+      ),
+    ).toThrow(
+      expect.objectContaining({ data: expect.objectContaining({ reason: 'invalid_cursor' }) }),
+    );
+  });
+
+  it('normalizes published identifiers without inventing a Senate phase URI', () => {
+    expect(parseMemberId('https://dati.senato.it/senatore/32600.html')).toEqual({
+      chamber: 'senato',
+      id: '32600',
+      key: 'senato:32600',
+      uri: 'http://dati.senato.it/senatore/32600',
+    });
+    expect(parseVoteKey('https://dati.camera.it/ocd/votazione.rdf/vs19_753_001')).toEqual({
+      chamber: 'camera',
+      legislature: 19,
+      id: 'vs19_753_001',
+      key: 'camera:vs19_753_001',
+      uri: 'http://dati.camera.it/ocd/votazione.rdf/vs19_753_001',
+    });
+    expect(parseBillKey('19:S.1822')).toEqual({
+      chamber: 'senato',
+      legislature: 19,
+      number: '1822',
+      key: '19:S.1822',
+    });
+    expect(parseBillKey('https://dati.senato.it/ddl/59945.html')).toEqual({
+      chamber: 'senato',
+      uri: 'http://dati.senato.it/ddl/59945',
+    });
+    expect(() => parseBillKey('unknown:S.1822')).toThrow(
+      expect.objectContaining({
+        data: expect.objectContaining({ field: 'key', reason: 'invalid_selector' }),
+      }),
+    );
+  });
+});

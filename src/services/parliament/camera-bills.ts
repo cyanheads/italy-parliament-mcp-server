@@ -1,0 +1,366 @@
+/** @fileoverview Camera bill search and hydration, including historical legislatures. */
+import {
+  type BillBindings,
+  type BillFilters,
+  type BillOrder,
+  billAfter,
+  billDate,
+  billDetailCache,
+  billPrefixes,
+  cameraActPrefix,
+  cameraLegislature,
+  dateFilters,
+  invalidBillData,
+  ocd,
+  readBillCollection,
+  textField,
+  uniqueRecords,
+} from './bill-query.js';
+import type { BillPhase } from './bill-schema.js';
+import { type Legislature, type MemberId, parseBillKey } from './identifiers.js';
+import { select } from './sparql-client.js';
+import { rdfLiteral, textIndexExpression } from './sparql-literal.js';
+
+const graph = `FROM <${ocd}>`;
+const base = '?root a ocd:atto; dc:title ?title .';
+const orderDate =
+  'COALESCE(REPLACE(STR(?published), "^([0-9]{4})([0-9]{2})([0-9]{2})$", "$1-$2-$3"), "")';
+const state =
+  '?root ocd:rif_statoIter ?event . ?event dc:type ?status . OPTIONAL { ?event dc:date ?statusDate }';
+const latestState = `${state}
+  FILTER NOT EXISTS {
+    ?root ocd:rif_statoIter ?newer . ?newer dc:type ?newStatus .
+    OPTIONAL { ?newer dc:date ?newDate }
+    FILTER(COALESCE(STR(?newDate), "") > COALESCE(STR(?statusDate), "") ||
+      (COALESCE(STR(?newDate), "") = COALESCE(STR(?statusDate), "") && STR(?newer) > STR(?event)))
+  }`;
+
+const cameraNature: Record<NonNullable<BillFilters['nature']>, string> = {
+  ordinaria: 'legge_ordinaria$',
+  conversione_di_decreto_legge: 'conversione',
+  bilancio: 'bilancio',
+  costituzionale: 'costituzionale',
+};
+
+function cameraTerm(term: Legislature) {
+  return `?root ocd:rif_leg <${cameraLegislature(term)}> .`;
+}
+
+function cameraSelect(
+  columns: string,
+  pattern: string,
+  tail: string,
+  signal: AbortSignal,
+  detail = false,
+) {
+  return select(
+    'camera',
+    `${billPrefixes} SELECT DISTINCT ${columns} ${graph} WHERE { ${pattern} } ${tail}`,
+    signal,
+    detail ? billDetailCache : {},
+  );
+}
+
+function signaturePattern(member: MemberId, term: Legislature) {
+  const person = rdfLiteral(member.uri);
+  const deputy = rdfLiteral(`${ocd}deputato.rdf/d${member.id}_${term}`);
+  return `?root ?role ?signer .
+    FILTER(?role IN (ocd:primo_firmatario, ocd:altro_firmatario))
+    OPTIONAL { ?signer ocd:rif_persona ?person }
+    FILTER(STR(?signer) = ${person} || STR(?signer) = ${deputy} || STR(?person) = ${person})`;
+}
+
+function cameraTitle(row: BillBindings, root: string, order = 1): BillPhase {
+  const parsed = parseBillKey(root);
+  const title = textField(row, 'title');
+  if (!parsed.key || !parsed.number || !title) invalidBillData('camera');
+  const page_url = textField(row, 'page');
+  const nature = textField(row, 'nature') ?? textField(row, 'natureUri')?.split('/').at(-1);
+  const initiative = textField(row, 'initiative');
+  const presented_on = billDate(row, 'published');
+  const status = textField(row, 'status');
+  const status_on = billDate(row, 'statusDate');
+  return {
+    key: parsed.key,
+    chamber: 'camera',
+    number: parsed.number,
+    order,
+    title,
+    uri: root,
+    ...(page_url && { page_url }),
+    ...(nature && { nature }),
+    ...(initiative && { initiative }),
+    ...(presented_on && { presented_on }),
+    ...(status && { status }),
+    ...(status_on && { status_on }),
+  };
+}
+
+const fields = `OPTIONAL { ?root dc:date ?published }
+  OPTIONAL { ?root dcterms:isReferencedBy ?page }
+  OPTIONAL { ?root ocd:iniziativa ?initiative }
+  OPTIONAL { ?root ocd:rif_natura ?natureUri . OPTIONAL { ?natureUri rdfs:label ?nature } }
+  OPTIONAL { ${latestState} }`;
+const columns = '?root ?title ?published ?page ?initiative ?natureUri ?nature ?status ?statusDate';
+
+/** Select historical root acts in date/key order before fetching their summary fields. */
+export async function searchCameraBills(
+  term: Legislature,
+  filters: BillFilters,
+  member: MemberId | undefined,
+  after: BillOrder | undefined,
+  limit: number,
+  signal: AbortSignal,
+) {
+  const { query, nature, initiative, status } = filters;
+  const conditions = [
+    cameraTerm(term),
+    query &&
+      `?root dc:title ?indexedTitle . ?indexedTitle bif:contains ${textIndexExpression(query)} .`,
+    nature &&
+      `?root ocd:rif_natura ?n . FILTER(REGEX(STR(?n), ${rdfLiteral(cameraNature[nature])}, "i"))`,
+    initiative &&
+      `?root ocd:iniziativa ?i . FILTER(REGEX(STR(?i), "${initiative === 'government' ? 'govern' : 'parlament'}", "i"))`,
+    status && `${latestState} FILTER(STR(?status) = ${rdfLiteral(status)})`,
+    member && signaturePattern(member, term),
+    `OPTIONAL { ?root dc:date ?published } BIND(${orderDate} AS ?date)`,
+    dateFilters(filters, '?date'),
+    billAfter(after, '?date'),
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const { rows } = await cameraSelect(
+    '?root ?date',
+    `${base} ${conditions}`,
+    `ORDER BY DESC(?date) DESC(STR(?root)) LIMIT ${limit}`,
+    signal,
+  );
+  return rows.map((row): BillOrder => {
+    const uri = row.root?.value;
+    if (!uri?.startsWith(cameraActPrefix)) invalidBillData('camera');
+    return [row.date?.value ?? '', uri];
+  });
+}
+
+/** Read published summary fields for a batch selected by the Camera root query. */
+export async function readCameraBills(keys: readonly string[], signal: AbortSignal) {
+  if (keys.length === 0) return new Map<string, BillPhase>();
+  const values = keys.map((key) => {
+    const uri = parseBillKey(key).uri;
+    if (uri?.startsWith(cameraActPrefix)) return `<${uri}>`;
+    return invalidBillData('camera');
+  });
+  const { rows } = await cameraSelect(
+    columns,
+    `VALUES ?root { ${values.join(' ')} } ${base} ${fields}`,
+    '',
+    signal,
+    true,
+  );
+  const phases = new Map<string, BillPhase>();
+  for (const row of rows) {
+    const root = row.root?.value;
+    if (!root) invalidBillData('camera');
+    phases.set(root, cameraTitle(row, root));
+  }
+  return phases;
+}
+
+/** Get published signatures and their capacities by act key. */
+export async function cameraSignedBills(member: MemberId, term: Legislature, signal: AbortSignal) {
+  const result = new Map<string, boolean>();
+  let after = '';
+  for (;;) {
+    const { rows } = await select(
+      'camera',
+      `${billPrefixes} SELECT ?root (MAX(IF(?role = ocd:primo_firmatario, 1, 0)) AS ?first) ${graph}
+      WHERE { ?root a ocd:atto . ${cameraTerm(term)} ${signaturePattern(member, term)}
+      FILTER(STR(?root) > ${rdfLiteral(after)}) } GROUP BY ?root ORDER BY STR(?root) LIMIT 500`,
+      signal,
+    );
+    for (const row of rows) {
+      const root = row.root?.value;
+      const first = row.first?.value;
+      if (!root?.startsWith(cameraActPrefix) || (first !== '0' && first !== '1'))
+        invalidBillData('camera');
+      result.set(root, first === '1');
+      after = root;
+    }
+    if (rows.length < 500) return result;
+  }
+}
+
+function cameraMember(uri: string | undefined): string | undefined {
+  const id =
+    /^https?:\/\/dati\.camera\.it\/ocd\/(?:persona\.rdf\/p(\d+)|deputato\.rdf\/d(\d+)_.+)$/u.exec(
+      uri ?? '',
+    );
+  return id ? `camera:${id[1] ?? id[2]}` : undefined;
+}
+
+const personNames =
+  'OPTIONAL { ?member foaf:firstName ?given; foaf:surname ?family } OPTIONAL { ?member rdfs:label ?label }';
+function personName(row: BillBindings): string | undefined {
+  const parts = [textField(row, 'given'), textField(row, 'family')].filter(Boolean).join(' ');
+  return textField(row, 'name') ?? (parts || textField(row, 'label'));
+}
+
+/** Fetch independent collections for the selected Camera phases in batches. */
+export async function hydrateCameraBills(phases: readonly BillPhase[], signal: AbortSignal) {
+  if (!phases.length) return new Map<string, BillPhase>();
+  const values = `VALUES ?root { ${phases.map(({ uri }) => `<${uri}>`).join(' ')} }`;
+  const read = (fields: string, body: string) =>
+    readBillCollection('camera', fields, `${values} { ${body} }`, signal);
+  const [texts, signatures, printed, appointments, assignments, states, transmission] =
+    await Promise.all([
+      read(
+        '?link ?type ?label',
+        `{ ?root dc:relation ?link . FILTER(REGEX(STR(?link), "\\\\.pdf($|[?#])", "i")) }
+      UNION { ?root ocd:rif_versioneTestoAtto ?version . ?version dc:relation ?link .
+        OPTIONAL { ?version dc:type ?type } OPTIONAL { ?version dc:title ?label } }`,
+      ),
+      read(
+        '?role ?member ?given ?family ?label ?added ?withdrawn',
+        `?root ?role ?signer .
+      FILTER(?role IN (ocd:primo_firmatario, ocd:altro_firmatario))
+      OPTIONAL { ?signer ocd:rif_persona ?person }
+      BIND(IF(isIRI(?signer), COALESCE(?person, ?signer), ?person) AS ?member)
+      ${personNames}
+      OPTIONAL { ?signer ocd:dataAggiuntaFirma ?added } OPTIONAL { ?signer ocd:dataRitiroFirma ?withdrawn }`,
+      ),
+      read('?role ?name', '?root ?role ?name . FILTER(?role IN (dc:creator, dc:contributor))'),
+      read(
+        '?member ?name ?label ?given ?family ?role ?committee ?date',
+        `?root ocd:rif_relatore ?appointment .
+      OPTIONAL { ?appointment dc:title ?name } OPTIONAL { ?appointment dc:type ?role }
+      OPTIONAL { ?appointment ocd:rif_deputato ?member . ${personNames} }
+      OPTIONAL { ?appointment ocd:rif_organo ?committee } OPTIONAL { ?appointment dc:date ?date }`,
+      ),
+      read(
+        '?committee ?name ?sede ?date',
+        `?root ocd:rif_assegnazione ?assignment . ?assignment ocd:rif_organo ?committee .
+      OPTIONAL { ?committee rdfs:label ?name } OPTIONAL { ?assignment ocd:sede ?sede }
+      OPTIONAL { ?assignment dc:date ?date }`,
+      ),
+      read('?status ?statusDate', state),
+      read(
+        '?provenance',
+        '?root ocd:rif_trasmissione ?transmission . ?transmission (dcterms:provenance|dc:provenance) ?provenance',
+      ),
+    ]);
+  return new Map(
+    phases.map((phase) => {
+      const rowsOf = (collection: Map<string, BillBindings[]>) => collection.get(phase.uri) ?? [];
+      const matchedSignatures = rowsOf(signatures).flatMap((row) => {
+        const name = personName(row);
+        if (!name) return [];
+        const member_id = cameraMember(row.member?.value);
+        const added_on = billDate(row, 'added');
+        const withdrawn_on = billDate(row, 'withdrawn');
+        return [
+          {
+            name,
+            first_signatory: row.role?.value === `${ocd}primo_firmatario`,
+            ...(member_id && { member_id }),
+            ...(added_on && { added_on }),
+            ...(withdrawn_on && { withdrawn_on }),
+          },
+        ];
+      });
+      const signatories = uniqueRecords([
+        ...matchedSignatures,
+        ...rowsOf(printed).flatMap((row) => {
+          const name = textField(row, 'name');
+          const first_signatory = row.role?.value === 'http://purl.org/dc/elements/1.1/creator';
+          const normalize = (value: string) => value.toLowerCase().split(/\s+/u).sort().join(' ');
+          return name &&
+            !matchedSignatures.some(
+              (signature) =>
+                signature.first_signatory === first_signatory &&
+                normalize(signature.name) === normalize(name),
+            )
+            ? [{ name, first_signatory }]
+            : [];
+        }),
+      ]);
+      const iter_states = uniqueRecords(
+        rowsOf(states).flatMap((row) => {
+          const status = textField(row, 'status');
+          const date = billDate(row, 'statusDate');
+          return status ? [{ status, ...(date && { date }) }] : [];
+        }),
+      ).sort(
+        (a, b) => (b.date ?? '').localeCompare(a.date ?? '') || a.status.localeCompare(b.status),
+      );
+      const stage = rowsOf(transmission).some((row) =>
+        /^senato$/iu.test(row.provenance?.value.trim() ?? ''),
+      )
+        ? ('transmitted' as const)
+        : undefined;
+      const textRecords = uniqueRecords(
+        rowsOf(texts).flatMap((row) => {
+          const url = row.link?.value;
+          const label = textField(row, 'label');
+          return url
+            ? [{ kind: textField(row, 'type') ?? 'pdf', url, ...(label && { label }) }]
+            : [];
+        }),
+      );
+      return [
+        phase.uri,
+        {
+          ...phase,
+          ...(stage && { stage }),
+          signatories,
+          iter_states,
+          texts: textRecords.filter(
+            (record) =>
+              record.kind !== 'pdf' ||
+              record.label ||
+              !textRecords.some(
+                (other) => other.url === record.url && (other.kind !== 'pdf' || other.label),
+              ),
+          ),
+          rapporteurs: uniqueRecords(
+            rowsOf(appointments).flatMap((row) => {
+              const name = personName(row);
+              const member_id = cameraMember(row.member?.value);
+              const role = textField(row, 'role');
+              const committee_id = textField(row, 'committee');
+              const date = billDate(row, 'date');
+              return name
+                ? [
+                    {
+                      name,
+                      ...(member_id && { member_id }),
+                      ...(role && { role }),
+                      ...(committee_id && { committee_id }),
+                      ...(date && { date }),
+                    },
+                  ]
+                : [];
+            }),
+          ),
+          referrals: uniqueRecords(
+            rowsOf(assignments).flatMap((row) => {
+              const committee_id = textField(row, 'committee');
+              const committee_name = textField(row, 'name');
+              const sede = textField(row, 'sede');
+              const date = billDate(row, 'date');
+              return committee_id
+                ? [
+                    {
+                      committee_id,
+                      ...(committee_name && { committee_name }),
+                      ...(sede && { sede }),
+                      ...(date && { date }),
+                    },
+                  ]
+                : [];
+            }),
+          ),
+        },
+      ];
+    }),
+  );
+}

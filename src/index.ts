@@ -1,35 +1,34 @@
 #!/usr/bin/env node
-/**
- * @fileoverview italy-parliament-mcp-server MCP server entry point.
- * @module index
- */
+/** @fileoverview MCP access to the linked open data of Italy’s two parliamentary chambers. */
 
 import { createApp } from '@cyanheads/mcp-ts-core';
-import { echoPrompt } from './mcp-server/prompts/definitions/echo.prompt.js';
-import { echoResource } from './mcp-server/resources/definitions/echo.resource.js';
-import { echoAppUiResource } from './mcp-server/resources/definitions/echo-app-ui.app-resource.js';
-import { echoTool } from './mcp-server/tools/definitions/echo.tool.js';
-import { echoAppTool } from './mcp-server/tools/definitions/echo-app.app-tool.js';
+import { getBillTool } from './mcp-server/tools/definitions/get-bill.tool.js';
+import { getMemberTool } from './mcp-server/tools/definitions/get-member.tool.js';
+import { getVoteTool } from './mcp-server/tools/definitions/get-vote.tool.js';
+import { listReferenceTool } from './mcp-server/tools/definitions/list-reference.tool.js';
+import { querySparqlTool } from './mcp-server/tools/definitions/query-sparql.tool.js';
+import { searchBillsTool } from './mcp-server/tools/definitions/search-bills.tool.js';
+import { searchDebatesTool } from './mcp-server/tools/definitions/search-debates.tool.js';
+import { searchMembersTool } from './mcp-server/tools/definitions/search-members.tool.js';
+import { searchQuestionsTool } from './mcp-server/tools/definitions/search-questions.tool.js';
+import { searchVotesTool } from './mcp-server/tools/definitions/search-votes.tool.js';
 
 await createApp({
   name: 'italy-parliament-mcp-server',
   title: 'italy-parliament-mcp-server',
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
-  tools: [echoTool, echoAppTool],
-  resources: [echoResource, echoAppUiResource],
-  prompts: [echoPrompt],
-  // Server-level orientation forwarded to the model on every initialize: two to three
-  // cohesive sentences in one string literal, written for the calling agent (which tool
-  // opens a workflow, what chains into what). Operator configuration stays in the README.
-  // instructions: 'Resolve a name to an id with example_search, then pass that id to example_get for the full record. Results are paged; follow nextOffset until it is absent.',
-
-  // Session posture in code rather than in a Dockerfile. MCP_SESSION_MODE still
-  // wins when it is set. Add `require: 'stateful'` — `{ default: 'stateful',
-  // require: 'stateful' }` — when a tool asks the caller for input mid-handler,
-  // so a stateless deployment fails at startup instead of losing that tool.
-  // sessionMode: 'stateless',
-
-  // Release what setup() allocated: a watcher, a socket, a timer the framework
-  // cannot see. Runs after the transport stops and before the logger closes.
-  // teardown(core) { core.logger.info('bye', { requestId: 'shutdown', timestamp: new Date().toISOString() }); },
+  instructions:
+    'Search the Camera dei deputati and Senato della Repubblica with Italian terms. Pass returned chamber-qualified keys to the corresponding lookup, and follow next_cursor with the same filters. Electronic votes begin with legislature 13. Debate records link to proceedings. Check notices for source coverage and use itparl_list_reference for identifiers, vocabularies and supported query syntax.',
+  tools: [
+    searchBillsTool,
+    getBillTool,
+    searchVotesTool,
+    getVoteTool,
+    searchMembersTool,
+    getMemberTool,
+    searchQuestionsTool,
+    searchDebatesTool,
+    querySparqlTool,
+    listReferenceTool,
+  ],
 });
