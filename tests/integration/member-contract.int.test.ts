@@ -96,7 +96,7 @@ it('returns the Camera profile with its published photo and the Senate timeout r
   const result = expectParity(await runToolContract(getMemberTool, { member_id: 'camera:pr1981' }));
   expect(result).toMatchObject({
     found: true,
-    photo_url: photo.replace(' ', '%20'),
+    photo_url: 'http://archivio.camera.it/resources/ad07/low/imageD/de%20renzi_e.jpg',
     notices: [
       expect.objectContaining({
         code: 'incomplete_member_crosswalk',
