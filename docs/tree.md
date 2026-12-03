@@ -1,6 +1,6 @@
 # italy-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-02 09:54:23
+Generated on: 2026-12-03 00:51:54
 
 ```text
 italy-parliament-mcp-server/
@@ -24,6 +24,7 @@ italy-parliament-mcp-server/
 │   ├── extensions.json
 │   └── settings.json
 ├── changelog/
+│   ├── 0.1.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -134,12 +135,11 @@ italy-parliament-mcp-server/
 │   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
+├── skills/
+│   └── italy-parliament-guide/
+│       └── SKILL.md
 ├── src/
 │   ├── mcp-server/
-│   │   ├── prompts/
-│   │   │   └── definitions/
-│   │   ├── resources/
-│   │   │   └── definitions/
 │   │   └── tools/
 │   │       └── definitions/
 │   │           ├── get-bill.tool.ts
@@ -158,6 +158,7 @@ italy-parliament-mcp-server/
 │   │       ├── bill-query.ts
 │   │       ├── bill-schema.ts
 │   │       ├── camera-bills.ts
+│   │       ├── camera-text.ts
 │   │       ├── debate-queries.ts
 │   │       ├── debate-records.ts
 │   │       ├── debate-schema.ts
@@ -187,26 +188,26 @@ italy-parliament-mcp-server/
 │   │       └── votes.ts
 │   └── index.ts
 ├── tests/
-│   ├── fuzz/
 │   ├── helpers/
 │   │   └── upstream-protocol.mjs
 │   ├── integration/
 │   │   ├── bill-contract.int.test.ts
+│   │   ├── camera-history-contract.int.test.ts
+│   │   ├── camera-text.int.test.ts
 │   │   ├── debate-contract.int.test.ts
 │   │   ├── member-contract.int.test.ts
 │   │   ├── parliament-contract-fixture.ts
 │   │   ├── query-sparql-contract.int.test.ts
 │   │   ├── question-contract.int.test.ts
 │   │   ├── reference-contract.int.test.ts
+│   │   ├── senate-iter-membership.int.test.ts
 │   │   ├── upstream-protocol.int.test.ts
-│   │   └── vote-contract.int.test.ts
-│   ├── prompts/
-│   ├── resources/
-│   ├── services/
-│   │   └── parliament/
-│   │       └── foundation.test.ts
-│   ├── smoke/
-│   └── tools/
+│   │   ├── vote-contract.int.test.ts
+│   │   ├── vote-cursor.int.test.ts
+│   │   └── vote-selection.int.test.ts
+│   └── services/
+│       └── parliament/
+│           └── foundation.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
@@ -216,6 +217,7 @@ italy-parliament-mcp-server/
 ├── biome.json
 ├── bun.lock
 ├── bunfig.toml
+├── CHANGELOG.md
 ├── CLAUDE.md
 ├── devcheck.config.json
 ├── Dockerfile

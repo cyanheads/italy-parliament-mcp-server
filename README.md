@@ -1,6 +1,6 @@
 <div align="center">
   <h1>@cyanheads/italy-parliament-mcp-server</h1>
-  <p><b>Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament via MCP. STDIO or Streamable HTTP.</b>
+  <p><b>Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP.</b>
   <div>10 Tools</div>
   </p>
 </div>
@@ -13,9 +13,15 @@
 
 <div align="center">
 
-[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/italy-parliament-mcp-server/releases/latest/download/italy-parliament-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=italy-parliament-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvaXRhbHktcGFybGlhbWVudC1tY3Atc2VydmVyIl19) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22italy-parliament-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fitaly-parliament-mcp-server%22%5D%7D)
+[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/italy-parliament-mcp-server/releases/latest/download/italy-parliament-mcp-server.mcpb) [![Install in Codex](https://img.shields.io/badge/Install_in-Codex-000000?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU%2BT3BlbkFJPC90aXRsZT48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)](https://developers.openai.com/codex/mcp) [![Install in GitHub Copilot](https://img.shields.io/badge/Install_in-GitHub_Copilot-000000?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22italy-parliament-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fitaly-parliament-mcp-server%22%5D%7D)
 
 [![Framework](https://img.shields.io/badge/Built%20on-@cyanheads/mcp--ts--core-67E8F9?style=flat-square)](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
+
+</div>
+
+<div align="center">
+
+**Public Hosted Server:** [https://italy-parliament.caseyjhand.com/mcp](https://italy-parliament.caseyjhand.com/mcp)
 
 </div>
 
@@ -23,86 +29,133 @@
 
 ## Overview
 
-Search the official linked open data of the Camera dei deputati and Senato della Repubblica. Follow a bill between chambers, inspect its votes, and look up who served, signed, or spoke. The server needs no upstream API keys.
+Linked open data from Italy’s two parliamentary chambers, the Camera dei deputati and the Senato della Repubblica. Follow a bill from one chamber to the other, read a roll call down to each member’s position and group, look up deputies and senators, find oversight acts and debate records, or send a read-only SPARQL query to either chamber. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above, and needs no API key.
 
 ### Tools
 
 | Tool | Description |
-| --- | --- |
-| `itparl_search_bills` | Find legislative proceedings (*iter*) by title, term, origin, status, or signatory |
-| `itparl_get_bill` | Trace chamber phases, published text references, committee assignments, and votes |
-| `itparl_search_votes` | Find electronic votes by bill, date, kind, outcome, or member |
-| `itparl_get_vote` | Read the published tally and member positions, with counts by parliamentary group |
-| `itparl_search_members` | Find deputies and senators by name, chamber, legislature, or group |
-| `itparl_get_member` | Read a member’s mandates, group and committee history, and activity by term |
-| `itparl_search_questions` | Find parliamentary oversight acts, including questions and interpellations |
-| `itparl_search_debates` | Find Camera discussions and Senate interventions with links to proceedings |
-| `itparl_query_sparql` | Run a read-only SELECT or ASK against one chamber |
-| `itparl_list_reference` | Look up valid keys, vocabularies, coverage, and query constraints |
+|:---|:---|
+| `itparl_search_bills` | Find bills by Italian title terms, legislature, origin, nature, status, presentation date, initiative, or signatory |
+| `itparl_get_bill` | Trace a bill’s phases in both chambers, with texts, signatories, rapporteurs, committee referrals, and key votes |
+| `itparl_search_votes` | Find electronic roll calls by chamber, date, bill, kind, outcome, or member |
+| `itparl_get_vote` | Read one roll call: the published tally, each member’s position, and counts by parliamentary group |
+| `itparl_search_members` | Find deputies and senators by name, chamber, legislature, or parliamentary group |
+| `itparl_get_member` | Read a member’s mandates, group and committee history, government posts, and activity in one legislature |
+| `itparl_search_questions` | Find oversight acts such as questions and interpellations by type, signatory, addressee, or date |
+| `itparl_search_debates` | Find Camera discussions and Senate interventions by sitting date, bill, or speaker |
+| `itparl_query_sparql` | Run a read-only SPARQL SELECT or ASK against one chamber’s endpoint |
+| `itparl_list_reference` | List identifier formats, legislatures, groups, committees, vocabularies, and SPARQL constraints |
 
 ## Capability reference
 
-Search pages default to 25 results. Pass `next_cursor` as `cursor` with the same tool and filters. `limit_applied` gives the effective page size, and `legislature_applied` identifies the term when one was selected. Read `notices` for source coverage and check `sources` for attribution. Use Italian terms for titles and published labels.
-
-If one chamber is unavailable during a two-chamber search, a partial page identifies the missing chamber in `notices`. Its continuation stays with the original sources. Start a fresh search to query both chambers again.
-
 ### `itparl_search_bills` <sub>tool</sub>
 
-- Defaults to the current legislature. From legislature 13 onward, each result groups chamber phases using the Senate iter index. Earlier terms return Camera acts.
-- Filter by Italian title terms, origin, nature, latest status, first-phase presentation date, initiative, or signatory. Up to 100 per page.
+- Italian title terms (`query`), `origin`, `nature`, latest-phase `status`, first-phase presentation dates, `initiative`, and signatory `member_id`; defaults to the current legislature; up to 100 per page
+- From legislature 13 onward, the Senate index returns one legislative history with `phase_keys` across both chambers. Earlier terms and eligible searches during a Senate outage return Camera acts. Check the coverage notice before treating a result as a complete history. Pass a phase key to `itparl_get_bill`
+
+---
 
 ### `itparl_get_bill` <sub>tool</sub>
 
-- Accepts a phase key such as `19:S.1822`, a bill number such as `S. 1822`, or a recognized official phase URI. An unqualified number defaults to the current term unless you specify `legislature`.
-- Returns ordered phases, text URLs or URNs, signatories, rapporteurs, committee referrals, available status history, and key votes. Set `include: ["all_votes"]` for a separate page of associated votes, including amendment votes, up to 100 per page.
+- `key` takes a phase key (`19:C.3189`), a bill number (`C.3189`, `A.C. 3189`, `AC 3189`, `A.S. 2053`, `DDL S.2053`), or an official phase URI; an unqualified number resolves in `legislature`, or the current one
+- Returns `phases` in iter order with text URLs and URNs, signatories, rapporteurs, committee referrals, and Camera status history, plus `key_votes` (final and confidence votes); `found: false` when no phase matches
+- `include: ["all_votes"]` adds every associated vote, amendment votes included, up to 100 per page; `limit` and `cursor` apply only with it
+
+---
 
 ### `itparl_search_votes` <sub>tool</sub>
 
-- Electronic voting records begin with legislature 13. Filter by chamber, legislature, date, bill phase, kind, outcome, or member. Up to 500 per page.
-- With `member_id`, rows carry that member’s position and the response counts positions across the matching set. Senate vote kinds use published labels. Check notices for limits on classification and cross-chamber member coverage.
+- Electronic roll calls from legislature 13 onward, filtered by `chamber`, `legislature`, dates, `bill_key`, `kind` (`final`, `confidence`, `secret`), `outcome`, or `member_id`; up to 500 per page
+- With `member_id`, each row carries that member’s `position`, and `summary` counts positions across every matching vote
+- `kind_basis` records whether a kind comes from Camera vote flags or a match on the Senate’s published label
+
+---
 
 ### `itparl_get_vote` <sub>tool</sub>
 
-- Accepts a vote key or recognized official vote URL. Returns the tally, published and normalized member positions, and group counts based on membership on the vote date. Set `group_breakdown: false` to skip group counts.
-- The Senate roster excludes senators absent without leave. Check notices for unresolved group assignments and tally discrepancies.
+- `key` takes a vote key (`senato:19-469-6`, `camera:vs19_753_001`) or an official vote URL
+- Returns the `tally`, each member’s normalized `position` beside the `published_position`, `position_counts`, and `group_breakdown` by group membership on the vote date (`group_breakdown: false` skips it); `found: false` when the vote isn’t published
+- Use `roster: "none"` for the published tally alone, or filter positions with `roster: {"member_id":"camera:301558"}` or `roster: {"position":"for"}`. Filtered counts cover the returned roster. The published tally covers the whole vote
+- Camera records `Ha votato` as `voted_direction_withheld` on secret ballots. Senate rosters omit senators absent without leave. Notices identify missing groups and discrepancies between complete rosters and published tallies
+
+---
 
 ### `itparl_search_members` <sub>tool</sub>
 
-- Find current or former members by case-insensitive name terms, legislature, chamber, or group key. An unfiltered call lists sitting members. Up to 100 per page.
-- Verified links between chamber records can identify one member across both chambers. Pass a returned `member_id` to the profile or activity tools.
+- Case-insensitive name terms (`query`), `chamber`, `legislature`, `group_id` (from the `groups` reference topic), or `current`; with no filters, lists sitting members; up to 100 per page
+- One row per person, with the other chamber’s ID in `alternate_member_id` when a verified link joins the Camera and Senate records; `member_id` feeds `itparl_get_member` and the member filters of the search tools
+
+---
 
 ### `itparl_get_member` <sub>tool</sub>
 
-- Returns available biography, mandates, groups, committees, and Camera government posts for a member key or recognized official URI.
-- Supply `legislature` to add counts of signed bills and oversight acts, and counts by recorded vote position.
+- `member_id` (including historical Camera IDs such as `camera:pr4189`) or an official member URI. Returns biography, `mandates`, `group_adhesions`, `committee_memberships`, and Camera `government_posts`, or `found: false`
+- `legislature` adds `activity`: distinct bills signed as first signatory or co-signatory, oversight acts signed, and vote counts by position
+
+---
 
 ### `itparl_search_questions` <sub>tool</sub>
 
-- Filter by chamber, legislature, published act type, signatory, or presentation date. Recipient office and completion filters apply to Camera records. Up to 100 per page.
-- Coverage starts with legislature 7 for Camera oversight acts and legislature 13 for Senate acts. Results link to the published text where available.
+- `chamber`, `legislature`, `type` (from the `question_types` reference topic), signatory `member_id`, and presentation dates; `addressee` and `concluded` search the Camera only; up to 100 per page
+- Camera acts start with legislature 7 and Senate acts with 13. The coverage notice names any filter or term that excludes a chamber. Each row links to its published text
+
+---
 
 ### `itparl_search_debates` <sub>tool</sub>
 
-- Filter by legislature, sitting date, bill, or speaker. Title and sitting-key filters apply to Camera records. Up to 100 per page.
-- Camera results group identified speakers by discussion. Senate results describe individual interventions. Follow the official sitting, transcript, or bulletin links for the speech text. Camera coverage is sparse in legislatures 11–12, skips legislature 13, and may lag for recent sittings.
+- `legislature`, sitting dates, `bill_key`, or `speaker_id`; title terms (`query`) and `sitting_key` search the Camera only; up to 100 per page
+- Camera rows are discussions listing every identified speaker; Senate rows are single interventions with the senator and agenda item. Sittings link to their published PDF, stenographic record, or bulletin
+- Camera records are sparse for legislatures 11–12 and absent for 13, and recent ones can trail published votes by about two weeks
+
+---
 
 ### `itparl_query_sparql` <sub>tool</sub>
 
-- Run SELECT or ASK against `camera` or `senato`. Returns typed RDF bindings or an ASK boolean, alongside the executed query and source.
-- SELECT defaults to 100 rows when the query omits LIMIT. Pass `limit` for a server-added limit up to 1,000 or use an explicit LIMIT up to 10,000. ASK takes no `limit`. Read the `query_constraints` and `prefixes` reference topics for dialect and paging rules.
+- `chamber` (`camera` or `senato`) and a SELECT or ASK `query`; the `prefixes` reference topic lists the predeclared namespaces and `query_constraints` the supported syntax
+- SELECT without a LIMIT returns 100 rows, or `limit` up to 1,000; an explicit LIMIT goes up to 10,000, and `possibly_truncated` marks a response at that ceiling
+- Returns typed RDF bindings or the ASK `boolean`, with the `executed_query` sent to the endpoint
+
+---
 
 ### `itparl_list_reference` <sub>tool</sub>
 
-- Topics are `chambers`, `vote_positions`, `identifiers`, `query_constraints`, `prefixes`, `search_syntax`, `legislatures`, `groups`, `committees`, `bill_statuses`, and `question_types`.
-- Sourced lists page up to 100 rows. Bundled tables return in full.
+- Topics: `chambers`, `vote_positions`, `identifiers`, `query_constraints`, `prefixes`, `search_syntax`, `legislatures`, `groups`, `committees`, `bill_statuses`, `question_types`
+- `groups`, `committees`, `bill_statuses`, and `question_types` come from the chambers’ data, accept `chamber` and `legislature` filters, and page up to 100 rows; the other topics return complete tables
+
+## Features
+
+Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): stdio and Streamable HTTP transports, pluggable auth (`none` / `jwt` / `oauth`), swappable storage (`in-memory`, `filesystem`, `Supabase`, `Cloudflare KV/R2/D1`), structured logging with optional OpenTelemetry tracing.
+
+Parliament-specific:
+
+- Queries the official SPARQL endpoints of the Camera ([dati.camera.it](https://dati.camera.it/ocd-rappresentazione-semantica-e-documentazione)) and the Senate ([dati.senato.it](https://dati.senato.it/sito/21))
+- Records are in Italian: title searches take Italian terms, and status and act-type filters take the exact published values `itparl_list_reference` lists
+- Legislatures are Republic numbers, `costituente`, `consulta_nazionale`, or Kingdom terms `k1`–`k30`; the `legislatures` reference topic lists each chamber’s collections by term
+- A member appears once across both chambers only when a verified identifier links the Camera and Senate records
+- Bill texts, oversight documents, and transcripts come back as links and URNs to the publisher’s copy. Every result names its `sources` with their data license: Camera data is [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), Senate data [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) ([Senate license terms](https://dati.senato.it/sito/19?testo_generico=24))
+
+Agent-friendly output:
+
+- Coverage in the response: `notices` carry machine-readable codes for coverage gaps, clamped limits, and empty results, often with the `itparl_list_reference` topic to read next; `legislature_applied` and `limit_applied` echo what the server used
+- Graceful partial failure: when one chamber fails during a two-chamber search, the first page returns the other chamber’s results with a `partial_source_coverage` notice naming the missing chamber and the reason. Restart without a cursor to retry both
+- Filter-bound pagination: searches return 25 rows by default, and `next_cursor` carries the filters and contributing chambers, so a cursor sent with different filters fails as `invalid_cursor`
+- Discriminated results: `found: true | false` on bill, vote, and member lookups, and typed error reasons (`invalid_selector`, `invalid_cursor`, `upstream_timeout`, `upstream_rate_limited`, …) to branch on
 
 ## Getting started
+
+Connect to the hosted instance, no install:
+
+```sh
+claude mcp add --transport http italy-parliament-mcp-server https://italy-parliament.caseyjhand.com/mcp
+```
+
+Or run it locally:
 
 ```sh
 claude mcp add italy-parliament-mcp-server -- npx -y @cyanheads/italy-parliament-mcp-server
 ```
 
-For clients that accept an `mcpServers` config:
+For other clients, add this to the MCP config file:
 
 ```json
 {
@@ -115,39 +168,62 @@ For clients that accept an `mcpServers` config:
 }
 ```
 
-Try a published Senate bill and roll call:
-
-| Tool | Arguments | What to look for |
-| --- | --- | --- |
-| `itparl_get_bill` | `{"key":"19:S.1822"}` | Ordered phases and links to the original bill records |
-| `itparl_get_vote` | `{"key":"senato:19-469-6"}` | Published tally, individual positions, and group counts |
-| `itparl_get_member` | `{"member_id":"senato:32600","legislature":19}` | The presiding member’s published profile and term activity |
-| `itparl_list_reference` | `{"topic":"legislatures"}` | Published legislature keys and coverage by chamber |
+For Docker or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
-Stdio is the default. For local Streamable HTTP:
+The server reads no settings of its own. These framework settings control transport, auth, logging, and telemetry:
 
-```sh
-MCP_TRANSPORT_TYPE=http npx -y @cyanheads/italy-parliament-mcp-server
-claude mcp add --transport http italy-parliament-mcp-server http://127.0.0.1:3010/mcp
-```
+| Variable | Description | Default |
+|:---|:---|:---|
+| `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
+| `MCP_HTTP_HOST` | HTTP server host. | `127.0.0.1` |
+| `MCP_HTTP_PORT` | HTTP server port. | `3010` |
+| `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. | `stateless` |
+| `MCP_AUTH_MODE` | Authentication: `none`, `jwt`, or `oauth`. | `none` |
+| `MCP_LOG_LEVEL` | Log level (`debug`, `info`, `warning`, `error`, etc.). | `info` |
+| `LOGS_DIR` | Directory for log files (Node.js only). | `<app-root>/logs` |
+| `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
+| `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server’s author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
-Run the second command in a separate terminal. See [`.env.example`](.env.example) for HTTP, authentication, logging, and telemetry settings. Usage reports are off by default. Set `MCP_USAGE_REPORTING=true` to share tool-call summaries, or `DO_NOT_TRACK=1` to disable reports regardless of the opt-in.
+See [`.env.example`](./.env.example) for the common framework overrides.
+
+### Usage reports
+
+Usage reports (telemetry) are **off by default**. Nothing is sent unless you set `MCP_USAGE_REPORTING=true`, and `DO_NOT_TRACK` is respected: any value other than `0`, `false`, `no`, or `off` keeps reports off.
+
+When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/reports` once a day and at shutdown: tool-call counts, failure types, latency, the server and runtime versions, OS, and CPU architecture. It identifies the install only by a keyed hash of a random ID and never includes argument values, results, error messages, environment values, or hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports).
 
 ## Running the server
 
-Use Node.js ≥24 for the npm package. Building from source requires Bun ≥1.4.4.
+### Local development
 
-```sh
-git clone https://github.com/cyanheads/italy-parliament-mcp-server.git
-cd italy-parliament-mcp-server
-bun install
-bun run rebuild
-bun run start:stdio
-```
+Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
 
-Run `bun run start:http` for Streamable HTTP. Run `bun run devcheck` and `bun run test` before submitting changes.
+- **Clone and install**:
+
+  ```sh
+  git clone https://github.com/cyanheads/italy-parliament-mcp-server.git
+  cd italy-parliament-mcp-server && bun install
+  ```
+
+- **Build and run the production version**:
+
+  ```sh
+  # One-time build
+  bun run rebuild
+
+  # Run the built server
+  bun run start:http
+  # or
+  bun run start:stdio
+  ```
+
+- **Run checks and tests**:
+  ```sh
+  bun run devcheck  # Lints, formats, type-checks, and more
+  bun run test      # Runs the test suite
+  ```
 
 ### Docker
 
@@ -155,19 +231,37 @@ Run `bun run start:http` for Streamable HTTP. Run `bun run devcheck` and `bun ru
 docker run --rm -p 127.0.0.1:3010:3010 ghcr.io/cyanheads/italy-parliament-mcp-server:latest
 ```
 
-The image serves HTTP at `/mcp` and health checks at `/healthz`. For stdio clients, use:
+The image defaults to HTTP transport, stateless session mode, and logs to `/var/log/italy-parliament-mcp-server`. To run it over stdio from an MCP client, use `"command": "docker"` with `"args": ["run", "-i", "--rm", "-e", "MCP_TRANSPORT_TYPE=stdio", "ghcr.io/cyanheads/italy-parliament-mcp-server:latest"]`. To build locally, `docker build -t italy-parliament-mcp-server .`; OpenTelemetry peer dependencies are installed by default — build with `--build-arg OTEL_ENABLED=false` to omit them.
+
+## Project structure
+
+| Directory | Purpose |
+|:---|:---|
+| `src/index.ts` | `createApp()` entry point: registers the ten tools and sets the server instructions. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). |
+| `src/services/parliament` | SPARQL client and cache, query builders and wire schemas per domain, chamber federation, identifier parsing, and cursor pagination. |
+| `tests/` | Tool contract tests against Camera and Senate fixtures (`tests/integration/`) and service tests (`tests/services/`). |
+| `docs/design.md` | Parliament data contracts: sources and coverage, wire conventions, tool contracts, and failure reasons. |
+
+## Development guide
+
+See [`CLAUDE.md`](./CLAUDE.md) for development guidelines and architectural rules. The short version:
+
+- Handlers throw, framework catches — no `try/catch` in tool logic
+- Pass `ctx.signal` to every service call; use `ctx.log` for logging
+- Register new tools in the `createApp()` arrays in `src/index.ts`
+- Build query literals with `sparql-literal.ts`, so caller strings never become SPARQL syntax
+- Wrap external API calls: validate raw → normalize to domain type → return output schema; never fabricate missing fields
+
+## Contributing
+
+Issues are welcome. Run checks and tests before submitting:
 
 ```sh
-docker run --rm -i -e MCP_TRANSPORT_TYPE=stdio ghcr.io/cyanheads/italy-parliament-mcp-server:latest
+bun run devcheck
+bun run test
 ```
 
-## Sources and licensing
+## License
 
-- Camera dei deputati linked open data and ontology documentation. [Camera data portal](https://dati.camera.it/ocd-rappresentazione-semantica-e-documentazione), [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
-- Senato della Repubblica linked open data and ontology documentation. [Senate data license](https://dati.senato.it/sito/19?testo_generico=24), [Senate ontology](https://dati.senato.it/sito/21), [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
-
-Bill texts, oversight documents, and proceedings are available through the published links or URNs. Coverage and freshness follow each chamber’s publication. The server code is licensed under [Apache 2.0](LICENSE).
-
-## Development
-
-See the [developer protocol](AGENTS.md), [design notes](docs/design.md), and [project tree](docs/tree.md). Report bugs or request features using the [issue forms](https://github.com/cyanheads/italy-parliament-mcp-server/issues/new/choose). Report vulnerabilities using the [security policy](.github/SECURITY.md).
+This project is licensed under the Apache 2.0 License. See the [LICENSE](./LICENSE) file for details.
