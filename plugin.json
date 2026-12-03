@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "italy-parliament-mcp-server",
   "version": "0.1.1",
-  "description": "Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament via MCP. STDIO or Streamable HTTP.",
+  "description": "Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "Casey Hand",
     "email": "casey@caseyjhand.com",
@@ -17,14 +17,20 @@
     "legislation",
     "bills",
     "votes",
+    "camera-dei-deputati",
+    "senato",
+    "sparql",
+    "linked-open-data",
+    "open-data",
     "mcp",
     "mcp-server",
     "model-context-protocol",
+    "typescript",
+    "bun",
+    "stdio",
+    "streamable-http",
     "ai-agents",
     "ai-tools",
-    "typescript",
-    "cyanheads",
-    "stdio",
-    "streamable-http"
+    "cyanheads"
   ]
 }

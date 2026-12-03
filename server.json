@@ -1,12 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/italy-parliament-mcp-server",
-  "description": "Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament.",
+  "description": "Trace bills through Italy’s Parliament, read roll calls, search members, questions, and debates.",
   "repository": {
     "url": "https://github.com/cyanheads/italy-parliament-mcp-server",
     "source": "github"
   },
   "version": "0.1.1",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://italy-parliament.caseyjhand.com/mcp"
+    }
+  ],
   "packages": [
     {
       "registryType": "npm",

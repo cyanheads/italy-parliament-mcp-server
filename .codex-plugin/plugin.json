@@ -1,7 +1,7 @@
 {
   "name": "italy-parliament-mcp-server",
   "version": "0.1.1",
-  "description": "Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament via MCP. STDIO or Streamable HTTP.",
+  "description": "Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -10,12 +10,12 @@
   "homepage": "https://github.com/cyanheads/italy-parliament-mcp-server#readme",
   "repository": "https://github.com/cyanheads/italy-parliament-mcp-server",
   "license": "Apache-2.0",
-  "keywords": ["italy","parliament","legislation","bills","votes","mcp","mcp-server","model-context-protocol","ai-agents","ai-tools","typescript","cyanheads","stdio","streamable-http"],
+  "keywords": ["italy", "parliament", "legislation", "bills", "votes", "camera-dei-deputati", "senato", "sparql", "linked-open-data", "open-data", "mcp", "mcp-server", "model-context-protocol", "typescript", "bun", "stdio", "streamable-http", "ai-agents", "ai-tools", "cyanheads"],
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "italy-parliament-mcp-server",
-    "shortDescription": "Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament via MCP. STDIO or Streamable HTTP.",
-    "longDescription": "Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament via MCP. STDIO or Streamable HTTP.",
+    "shortDescription": "Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP.",
+    "longDescription": "Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP.",
     "developerName": "cyanheads",
     "category": "research",
     "capabilities": ["Read"],
