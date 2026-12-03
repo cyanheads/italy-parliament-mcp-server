@@ -50,7 +50,7 @@ Linked open data from Italy’s two parliamentary chambers, the Camera dei deput
 
 ### `itparl_search_bills` <sub>tool</sub>
 
-- Italian title terms (`query`), `origin`, `nature`, latest-phase `status`, first-phase presentation dates, `initiative`, and signatory `member_id`; defaults to the current legislature; up to 100 per page
+- Italian title terms (`query`), `origin`, `nature`, latest-phase `status` (Senate vocabulary from legislature 13), first-phase presentation dates, `initiative`, and signatory `member_id`; defaults to the current legislature; up to 100 per page
 - From legislature 13 onward, the Senate index returns one legislative history with `phase_keys` across both chambers. Earlier terms and eligible searches during a Senate outage return Camera acts. Check the coverage notice before treating a result as a complete history. Pass a phase key to `itparl_get_bill`
 
 ---
@@ -58,7 +58,7 @@ Linked open data from Italy’s two parliamentary chambers, the Camera dei deput
 ### `itparl_get_bill` <sub>tool</sub>
 
 - `key` takes a phase key (`19:C.3189`), a bill number (`C.3189`, `A.C. 3189`, `AC 3189`, `A.S. 2053`, `DDL S.2053`), or an official phase URI; an unqualified number resolves in `legislature`, or the current one
-- Returns `phases` in iter order with text URLs and URNs, signatories, rapporteurs, committee referrals, and Camera status history, plus `key_votes` (final and confidence votes); `found: false` when no phase matches
+- Returns `phases` in iter order with text URLs and URNs, signatories, rapporteurs, committee referrals, and Camera status history, plus `key_votes` (final and confidence votes) and the enacted law’s number and date when published; `found: false` when no phase matches
 - `include: ["all_votes"]` adds every associated vote, amendment votes included, up to 100 per page; `limit` and `cursor` apply only with it
 
 ---
@@ -104,7 +104,7 @@ Linked open data from Italy’s two parliamentary chambers, the Camera dei deput
 ### `itparl_search_debates` <sub>tool</sub>
 
 - `legislature`, sitting dates, `bill_key`, or `speaker_id`; title terms (`query`) and `sitting_key` search the Camera only; up to 100 per page
-- Camera rows are discussions listing every identified speaker; Senate rows are single interventions with the senator and agenda item. Sittings link to their published PDF, stenographic record, or bulletin
+- Camera discussions list all identified speakers by default. With a Camera `speaker_id`, use `speakers: "matched"` for that deputy’s interventions or `"none"` for an empty speaker list. `speaker_count` counts distinct published identities before selection. Senate rows are single interventions with the senator and agenda item. Sittings link to their published PDF, stenographic record, or bulletin
 - Camera records are sparse for legislatures 11–12 and absent for 13, and recent ones can trail published votes by about two weeks
 
 ---
@@ -112,7 +112,7 @@ Linked open data from Italy’s two parliamentary chambers, the Camera dei deput
 ### `itparl_query_sparql` <sub>tool</sub>
 
 - `chamber` (`camera` or `senato`) and a SELECT or ASK `query`; the `prefixes` reference topic lists the predeclared namespaces and `query_constraints` the supported syntax
-- SELECT without a LIMIT returns 100 rows, or `limit` up to 1,000; an explicit LIMIT goes up to 10,000, and `possibly_truncated` marks a response at that ceiling
+- SELECT without an explicit LIMIT returns up to 100 rows by default. Set `limit` up to 1,000. A full server-added window carries a continuation notice. An explicit LIMIT can reach 10,000, where `possibly_truncated` signals the publisher’s ceiling
 - Returns typed RDF bindings or the ASK `boolean`, with the `executed_query` sent to the endpoint
 
 ---
@@ -129,14 +129,14 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 Parliament-specific:
 
 - Queries the official SPARQL endpoints of the Camera ([dati.camera.it](https://dati.camera.it/ocd-rappresentazione-semantica-e-documentazione)) and the Senate ([dati.senato.it](https://dati.senato.it/sito/21))
-- Records are in Italian: title searches take Italian terms, and status and act-type filters take the exact published values `itparl_list_reference` lists
+- Search titles in Italian. Use the bill status listed for the applicable index in `itparl_list_reference`. Oversight act types match the full published label case-insensitively
 - Legislatures are Republic numbers, `costituente`, `consulta_nazionale`, or Kingdom terms `k1`–`k30`; the `legislatures` reference topic lists each chamber’s collections by term
 - A member appears once across both chambers only when a verified identifier links the Camera and Senate records
 - Bill texts, oversight documents, and transcripts come back as links and URNs to the publisher’s copy. Every result names its `sources` with their data license: Camera data is [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), Senate data [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) ([Senate license terms](https://dati.senato.it/sito/19?testo_generico=24))
 
 Agent-friendly output:
 
-- Coverage in the response: `notices` carry machine-readable codes for coverage gaps, clamped limits, and empty results, often with the `itparl_list_reference` topic to read next; `legislature_applied` and `limit_applied` echo what the server used
+- Coverage in the response: `notices` carry machine-readable codes for coverage gaps, ignored blank filters, clamped limits, and empty results, often with the `itparl_list_reference` topic to read next; `legislature_applied` and `limit_applied` echo what the server used
 - Graceful partial failure: when one chamber fails during a two-chamber search, the first page returns the other chamber’s results with a `partial_source_coverage` notice naming the missing chamber and the reason. Restart without a cursor to retry both
 - Filter-bound pagination: searches return 25 rows by default, and `next_cursor` carries the filters and contributing chambers, so a cursor sent with different filters fails as `invalid_cursor`
 - Discriminated results: `found: true | false` on bill, vote, and member lookups, and typed error reasons (`invalid_selector`, `invalid_cursor`, `upstream_timeout`, `upstream_rate_limited`, …) to branch on

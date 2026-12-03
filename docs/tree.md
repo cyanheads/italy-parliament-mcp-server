@@ -1,6 +1,6 @@
 # italy-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 00:56:24
+Generated on: 2026-12-03 22:32:55
 
 ```text
 italy-parliament-mcp-server/
@@ -158,6 +158,7 @@ italy-parliament-mcp-server/
 │   │       ├── bill-index.ts
 │   │       ├── bill-query.ts
 │   │       ├── bill-schema.ts
+│   │       ├── blank-filters.ts
 │   │       ├── camera-bills.ts
 │   │       ├── camera-text.ts
 │   │       ├── debate-queries.ts
@@ -193,6 +194,7 @@ italy-parliament-mcp-server/
 │   │   └── upstream-protocol.mjs
 │   ├── integration/
 │   │   ├── bill-contract.int.test.ts
+│   │   ├── blank-search-filters.int.test.ts
 │   │   ├── camera-history-contract.int.test.ts
 │   │   ├── camera-text.int.test.ts
 │   │   ├── debate-contract.int.test.ts
