@@ -1,6 +1,6 @@
 {
   "name": "italy-parliament-mcp-server",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
