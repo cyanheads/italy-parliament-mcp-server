@@ -129,7 +129,7 @@ ENV NODE_ENV=production
 # OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
 ARG APP_VERSION
 LABEL org.opencontainers.image.title="italy-parliament-mcp-server"
-LABEL org.opencontainers.image.description="Trace bills, votes, members, questions, and debates in both chambers of Italy’s Parliament via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/italy-parliament-mcp-server"
@@ -148,9 +148,6 @@ COPY --from=build /usr/src/app/skills ./skills
 
 # Create and set permissions for the log directory, assigning ownership to the 'bun' user.
 RUN mkdir -p /var/log/italy-parliament-mcp-server && chown -R bun:bun /var/log/italy-parliament-mcp-server
-
-RUN mkdir -p /usr/src/app/.cache /usr/src/app/.mirror \
-  && chown -R bun:bun /usr/src/app/.cache /usr/src/app/.mirror
 
 # Switch to the non-root user
 USER bun

@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-/** @fileoverview MCP access to the linked open data of Italy’s two parliamentary chambers. */
+/**
+ * @fileoverview MCP access to the linked open data of Italy’s two parliamentary chambers.
+ * @module index
+ */
 
 import { createApp } from '@cyanheads/mcp-ts-core';
 import { getBillTool } from './mcp-server/tools/definitions/get-bill.tool.js';
@@ -16,6 +19,8 @@ import { searchVotesTool } from './mcp-server/tools/definitions/search-votes.too
 await createApp({
   name: 'italy-parliament-mcp-server',
   title: 'italy-parliament-mcp-server',
+  sessionMode: 'stateless',
+  skills: 'skills',
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   instructions:
     'Search the Camera dei deputati and Senato della Repubblica with Italian terms. Pass returned chamber-qualified keys to the corresponding lookup, and follow next_cursor with the same filters. Electronic votes begin with legislature 13. Debate records link to proceedings. Check notices for source coverage and use itparl_list_reference for identifiers, vocabularies and supported query syntax.',
