@@ -5,11 +5,7 @@ import { legislatureSchema } from './identifiers.js';
 import { noticeSchema, pageInputShape } from './pagination.js';
 import { sourceSchema } from './sparql-client.js';
 
-const optionalText = z
-  .string()
-  .trim()
-  .transform((value) => value || undefined)
-  .optional();
+const optionalText = z.string().trim().optional();
 
 export const debateInput = z.strictObject({
   chamber: z
@@ -31,8 +27,14 @@ export const debateInput = z.strictObject({
     'Bill phase key such as 19:C.3189. Search published links to the phases of its legislative iter.',
   ),
   speaker_id: optionalText.describe(
-    'Chamber-qualified member ID or official member RDF URI. Camera matches discussions and returns every published speaker in them.',
+    'Chamber-qualified member ID or official member RDF URI. Camera matches discussions with an intervention by this deputy.',
   ),
+  speakers: z
+    .enum(['all', 'matched', 'none'])
+    .default('all')
+    .describe(
+      'Camera speaker list: all identified interventions, only the specified Camera speaker (matched), or an empty list (none). Matched requires speaker_id. Senate senator data is always included.',
+    ),
   ...pageInputShape,
 });
 
@@ -77,6 +79,12 @@ const common = {
   key: z.string().describe('Stable chamber-qualified key for this discussion or intervention.'),
   legislature: legislatureSchema.describe('Legislature in which the debate took place.'),
   sitting,
+  speaker_count: z
+    .int()
+    .nonnegative()
+    .describe(
+      'Distinct published speaker identities before filtering the speaker list. A Senate intervention counts as one.',
+    ),
   bill_key: z
     .string()
     .optional()
@@ -95,7 +103,7 @@ export const debateOutput = z.strictObject({
               title: z.string().describe('Published discussion title.'),
               speakers: z
                 .array(speaker)
-                .describe('All identified speakers in the matching discussion.'),
+                .describe('Identified interventions selected by the speakers input.'),
             })
             .describe('A Camera plenary or committee discussion.'),
           z

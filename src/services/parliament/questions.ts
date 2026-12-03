@@ -15,7 +15,16 @@ import type { MemberIds } from './member-crosswalk.js';
 import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from './pagination.js';
 import type { questionInput, questionRow } from './question-schema.js';
 import { legislatures } from './reference-data.js';
-import { type Chamber, chamberSchema, type RdfTerm, select, sourcesFor } from './sparql-client.js';
+import {
+  type Chamber,
+  chamberSchema,
+  encodePublishedLinkSpaces,
+  partialFailureReason,
+  type RdfTerm,
+  select,
+  sourcesFor,
+  vocabularyTimeoutMs,
+} from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 
 type Input = z.infer<typeof questionInput>;
@@ -72,6 +81,22 @@ function signatoryFilter(chamber: Chamber, id: MemberId) {
     return `?act osr:iniziativa ?signature . ?signature osr:senatore <${id.uri}> .`;
   return `?act (ocd:primo_firmatario|ocd:altro_firmatario) ?deputy . FILTER(?deputy = <${id.uri}> || STRSTARTS(STR(?deputy),${rdfLiteral(cameraDeputyPrefix(id))}))`;
 }
+
+const actPattern = {
+  camera: '?act a ocd:aic ; dc:type ?kind ; ocd:rif_leg ?term',
+  senato: '?act a osr:SindacatoIspettivo ; osr:tipo ?kind ; osr:legislatura ?term',
+};
+
+function legislatureFilter(chamber: Chamber, term: Legislature) {
+  return chamber === 'camera'
+    ? `FILTER(?term=<${cameraLegislatureUri(term)}>)`
+    : `FILTER(?term=${term})`;
+}
+
+function typeFilter(type: string) {
+  return `FILTER(LCASE(STR(?kind))=${rdfLiteral(type.toLowerCase())})`;
+}
+
 function criteria(
   chamber: Chamber,
   input: Pick<Input, 'legislature' | 'type' | 'date_from' | 'date_to' | 'addressee' | 'concluded'>,
@@ -79,17 +104,10 @@ function criteria(
 ) {
   const cam = chamber === 'camera';
   const clauses = [
-    cam
-      ? '?act a ocd:aic ; dc:type ?kind ; dc:identifier ?number ; ocd:rif_leg ?term . OPTIONAL { ?act ocd:startDate ?day }'
-      : '?act a osr:SindacatoIspettivo ; osr:tipo ?kind ; osr:numero ?number ; osr:legislatura ?term . OPTIONAL { ?act osr:dataPresentazione ?day }',
+    `${actPattern[chamber]} ; ${cam ? 'dc:identifier ?number . OPTIONAL { ?act ocd:startDate ?day }' : 'osr:numero ?number . OPTIONAL { ?act osr:dataPresentazione ?day }'}`,
   ];
-  if (input.legislature !== undefined)
-    clauses.push(
-      cam
-        ? `FILTER(?term=<${cameraLegislatureUri(input.legislature)}>)`
-        : `FILTER(?term=${input.legislature})`,
-    );
-  if (input.type) clauses.push(`FILTER(STR(?kind)=${rdfLiteral(input.type)})`);
+  if (input.legislature !== undefined) clauses.push(legislatureFilter(chamber, input.legislature));
+  if (input.type) clauses.push(typeFilter(input.type));
   if (input.date_from)
     clauses.push(
       `FILTER(STR(?day)>=${rdfLiteral(cam ? input.date_from.replaceAll('-', '') : input.date_from)})`,
@@ -173,6 +191,43 @@ async function getPage(
 
 type QuestionRoot = ReturnType<typeof rootAct>;
 
+async function typeCoverage(
+  completed: { chamber: Chamber; value: QuestionRoot[] }[],
+  legislature: Legislature,
+  type: string,
+  signal: AbortSignal,
+): Promise<Notice | undefined> {
+  const published = await Promise.all(
+    completed.map(async ({ chamber, value }) => {
+      if (value.length) return { chamber, present: true };
+      try {
+        const { rows } = await select(
+          chamber,
+          `${prefixes} SELECT ?act ${dataset(chamber)} WHERE { ${actPattern[chamber]} . ${legislatureFilter(chamber, legislature)} FILTER(isLiteral(?kind)) ${typeFilter(type)} } LIMIT 1`,
+          signal,
+          { timeoutMs: vocabularyTimeoutMs },
+        );
+        const [row] = rows;
+        if (!row) return { chamber, present: false };
+        if (row.act?.type !== 'uri') throw malformed(chamber);
+        iri(chamber, row.act.value);
+        return { chamber, present: true };
+      } catch (error) {
+        if (!partialFailureReason(error, signal)) throw error;
+        return { chamber, present: undefined };
+      }
+    }),
+  );
+  const absent = published.find(({ present }) => present === false);
+  if (absent && published.some(({ present }) => present === true))
+    return {
+      code: 'question_coverage',
+      message: `${chamberName[absent.chamber]} has no published acts of type "${type}" in legislature ${legislature}.`,
+      reference_topic: 'question_types',
+    };
+  return undefined;
+}
+
 async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSignal) {
   // Senate sends these queries over GET. Camera sends them in a POST body.
   const batchSize = chamber === 'senato' ? 10 : 20;
@@ -228,7 +283,9 @@ async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSig
           field.reference?.value,
           predicate?.endsWith('/URLTesto') ? value : undefined,
         ]) {
-          if (url && !item.texts.some((link) => link.url === url)) item.texts.push({ url });
+          if (!url) continue;
+          const link = chamber === 'camera' ? encodePublishedLinkSpaces(url) : url;
+          if (!item.texts.some(({ url }) => url === link)) item.texts.push({ url: link });
         }
       }
       const signatures = signers.rows.filter((row) => row.act?.value === position.id);
@@ -414,6 +471,15 @@ export async function searchQuestions(input: Input, signal: AbortSignal) {
   };
   for (const row of merged.items) positions[row.item.chamber] = row.position;
   const noticesOut: Notice[] = [...notices, ...partial];
+  if (
+    active.length === 2 &&
+    input.legislature !== undefined &&
+    input.type &&
+    completed.some(({ value }) => !value.length)
+  ) {
+    const coverage = await typeCoverage(completed, input.legislature, input.type, signal);
+    if (coverage) noticesOut.push(coverage);
+  }
   if (!merged.items.length)
     noticesOut.push({
       code: 'empty_results',

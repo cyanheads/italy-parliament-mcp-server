@@ -16,25 +16,28 @@ import { readChambers } from './federation.js';
 import { type Legislature, legislatureSchema, parseBillKey, parseMemberId } from './identifiers.js';
 import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from './pagination.js';
 import { legislatures } from './reference-data.js';
-import { type Chamber, chamberSchema, sourcesFor } from './sparql-client.js';
+import { type Chamber, chamberSchema, sourcesFor, upstreamPartialReason } from './sparql-client.js';
 import { searchTerms } from './sparql-literal.js';
 
 const toolName = 'itparl_search_debates';
-const pageState = z.strictObject({
-  legislature: legislatureSchema.optional(),
-  cameraFallback: z.literal(true).optional(),
-  active: z.array(chamberSchema).min(1).max(2),
-  missing: z
-    .array(
-      z.strictObject({
-        chamber: chamberSchema,
-        reason: z.string().min(1),
-      }),
-    )
-    .max(1),
-  camera: debateAfter.optional(),
-  senato: debateAfter.optional(),
-});
+const pageState = z
+  .strictObject({
+    legislature: legislatureSchema.optional(),
+    cameraFallback: z.literal(true).optional(),
+    cameraFallbackReason: upstreamPartialReason.optional(),
+    active: z.array(chamberSchema).min(1).max(2),
+    missing: z
+      .array(
+        z.strictObject({
+          chamber: chamberSchema,
+          reason: z.string().min(1),
+        }),
+      )
+      .max(1),
+    camera: debateAfter.optional(),
+    senato: debateAfter.optional(),
+  })
+  .refine(({ cameraFallback, cameraFallbackReason }) => !cameraFallbackReason || cameraFallback);
 
 function invalid(message: string, field: string) {
   return validationError(message, { reason: 'invalid_selector', field });
@@ -90,7 +93,7 @@ function compareDebates(left: DebateRoot, right: DebateRoot) {
 
 /** Search the published debate records and preserve first-page contributors on continuation. */
 export async function searchDebates(input: DebateInput, signal: AbortSignal) {
-  const { cursor, limit, ...rawFilters } = input;
+  const { cursor, limit, speakers, ...rawFilters } = input;
   const { limit_applied, notices } = applyLimit(limit, 100);
   if (input.date_from && input.date_to && input.date_from > input.date_to)
     throw invalid('date_from must be on or before date_to.', 'date_from');
@@ -109,6 +112,11 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
     });
   const sitting = sittingUri(input.sitting_key);
   const speaker = input.speaker_id ? parseMemberId(input.speaker_id) : undefined;
+  if (speakers === 'matched' && (speaker?.chamber !== 'camera' || input.chamber === 'senato'))
+    throw invalid(
+      'Set speaker_id to a Camera deputy and select Camera or both to use matched speakers.',
+      'speakers',
+    );
   const parsedBill = input.bill_key ? parseBillKey(input.bill_key) : undefined;
   const filters = {
     ...rawFilters,
@@ -116,6 +124,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
     sitting_key: sitting,
     speaker_id: speaker?.key,
     bill_key: parsedBill?.key ?? parsedBill?.uri ?? input.bill_key,
+    ...(speakers !== 'all' && { speakers }),
   };
   const state = cursor ? decodeCursor(cursor, toolName, filters, pageState) : undefined;
   const lookupTerm = input.legislature ?? state?.legislature;
@@ -131,6 +140,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
           : state || input.chamber === 'senato' || speaker?.chamber === 'senato'
             ? 'deny'
             : 'allow',
+        state?.cameraFallbackReason,
       )
     : undefined;
   const bill = lookup?.identity ?? undefined;
@@ -228,6 +238,14 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
   const items = merged.items.map(({ id, chamber }) => {
     const item = hydrated.get(id);
     if (!item) invalidDebateData(chamber);
+    if (item.chamber === 'camera' && speakers !== 'all')
+      return {
+        ...item,
+        speakers:
+          speakers === 'none'
+            ? []
+            : item.speakers.filter(({ member_id }) => member_id === speaker?.key),
+      };
     return item;
   });
   if (!items.length)
@@ -261,6 +279,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
           missing,
           legislature: term,
           ...(bill?.cameraFallback && { cameraFallback: true }),
+          ...(bill?.cameraFallbackReason && { cameraFallbackReason: bill.cameraFallbackReason }),
           ...positions,
         })
       : null,

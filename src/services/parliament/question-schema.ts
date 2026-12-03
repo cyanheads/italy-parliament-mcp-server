@@ -5,11 +5,7 @@ import { legislatureSchema } from './identifiers.js';
 import { noticeSchema, pageInputShape } from './pagination.js';
 import { chamberSchema, sourceSchema } from './sparql-client.js';
 
-const text = z
-  .string()
-  .trim()
-  .transform((value) => value || undefined)
-  .optional();
+const text = z.string().trim().optional();
 const date = z.iso.date().optional();
 
 export const questionInput = z.strictObject({
@@ -23,7 +19,7 @@ export const questionInput = z.strictObject({
       'Legislature to search. Oversight acts begin in Republic term 7 for Camera and 13 for Senate.',
     ),
   type: text.describe(
-    'Exact published type from the question_types reference, for example INTERPELLANZA.',
+    'Full published type from question_types, matched case-insensitively, for example interpellanza.',
   ),
   member_id: text.describe('Chamber-qualified ID of a first signatory or co-signer.'),
   date_from: date.describe('Inclusive first presentation date, YYYY-MM-DD.'),

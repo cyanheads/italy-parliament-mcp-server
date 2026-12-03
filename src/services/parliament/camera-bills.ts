@@ -24,7 +24,7 @@ import {
   type MemberId,
   parseBillKey,
 } from './identifiers.js';
-import { select } from './sparql-client.js';
+import { encodePublishedLinkSpaces, select } from './sparql-client.js';
 import { rdfLiteral, textIndexExpression } from './sparql-literal.js';
 
 const graph = `FROM <${ocd}>`;
@@ -92,7 +92,8 @@ function cameraTitle(row: BillBindings, root: string, order = 1): BillPhase {
   const parsed = parseBillKey(root);
   const title = textField(row, 'title');
   if (!parsed.key || !parsed.number || !title) invalidBillData('camera');
-  const page_url = textField(row, 'page');
+  const page = textField(row, 'page');
+  const page_url = page && encodePublishedLinkSpaces(page);
   const nature = textField(row, 'nature') ?? textField(row, 'natureUri')?.split('/').at(-1);
   const initiative = textField(row, 'initiative');
   const presented_on = billDate(row, 'published');
@@ -347,7 +348,7 @@ export async function hydrateCameraBills(phases: readonly BillPhase[], signal: A
             ? [
                 {
                   kind: textField(row, 'type') ?? 'pdf',
-                  url,
+                  url: encodePublishedLinkSpaces(url),
                   ...(label && { label: cameraText(label) }),
                 },
               ]

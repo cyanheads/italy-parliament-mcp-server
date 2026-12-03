@@ -44,6 +44,20 @@ describe('itparl_query_sparql', () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
+  it('keeps Camera link terms as published alongside valid rows', async () => {
+    const published = 'http://archivio.camera.it/resources/ad07/low/imageD/de renzi_e.jpg';
+    const rows = [
+      { value: { type: 'uri', value: published } },
+      { value: { type: 'literal', value: 'another row' } },
+    ];
+    fetchFixture.mockResolvedValueOnce(
+      json({ head: { vars: ['value'] }, results: { bindings: rows } }),
+    );
+    const result = await runToolContract(querySparqlTool, { chamber: 'camera', query });
+    expect(result.structuredContent).toMatchObject({ rows, row_count: 2 });
+    expectTextParity(result);
+  });
+
   it.each([
     ['existing SAMPLE', 'SELECT (SAMPLE(?x) AS ?v) WHERE { VALUES ?x { 1 } }'],
     [
@@ -326,6 +340,54 @@ describe('itparl_query_sparql', () => {
     expect(result.structuredContent).toMatchObject({ rows: [], row_count: 0, totalCount: 0 });
     expect(expectTextParity(result)).toContain('0 total');
   });
+
+  it('does not announce a full caller-written LIMIT', async () => {
+    const rows = [{ value: { type: 'literal', value: 'Seduta' } }];
+    fetchFixture.mockResolvedValueOnce(
+      json({ head: { vars: ['value'] }, results: { bindings: rows } }),
+    );
+    const result = await runToolContract(querySparqlTool, {
+      chamber: 'camera',
+      query: `${query} LIMIT 1`,
+    });
+    expectTextParity(result);
+    expect(result.structuredContent).toMatchObject({
+      row_count: 1,
+      possibly_truncated: false,
+      notices: [],
+    });
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+  });
+
+  it.each([
+    [undefined, 100, ['server_limit_reached']],
+    [2, 2, ['server_limit_reached']],
+    [1500, 1000, ['limit_clamped', 'server_limit_reached']],
+  ] as const)(
+    'reports filling an inserted LIMIT with argument %s',
+    async (limit, effective, codes) => {
+      const rows = Array.from({ length: effective }, (_, index) => ({
+        value: { type: 'literal', value: String(index) },
+      }));
+      fetchFixture.mockResolvedValueOnce(
+        json({ head: { vars: ['value'] }, results: { bindings: rows } }),
+      );
+      const result = await runToolContract(querySparqlTool, {
+        chamber: 'senato',
+        query: `${query} ORDER BY ?value OFFSET 10`,
+        limit,
+      });
+      const text = expectTextParity(result);
+      expect(result.structuredContent).toMatchObject({
+        row_count: effective,
+        possibly_truncated: false,
+        notices: codes.map((code) => expect.objectContaining({ code })),
+      });
+      expect(result.structuredContent).not.toHaveProperty('totalCount');
+      expect(text).toContain(`LIMIT ${effective}`);
+      expect(text).toContain('more rows may exist');
+    },
+  );
 
   it.each([
     [

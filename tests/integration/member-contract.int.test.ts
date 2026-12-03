@@ -77,6 +77,36 @@ it('returns Camera matches when the optional Senate crosswalk is unavailable', a
   expect(profile).not.toHaveProperty('alternate_member_id');
 });
 
+it('returns the Camera profile with its published photo and the Senate timeout reason', async () => {
+  const match = `${camera}persona.rdf/pr1981`;
+  const photo = 'http://archivio.camera.it/resources/ad07/low/imageD/de renzi_e.jpg';
+  installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') return new Response(null, { status: 502 });
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return [
+        {
+          person: uri(match),
+          given: literal('Emilio'),
+          surname: literal('De Renzi'),
+          photo: uri(photo),
+        },
+      ];
+    return [];
+  });
+  const result = expectParity(await runToolContract(getMemberTool, { member_id: 'camera:pr1981' }));
+  expect(result).toMatchObject({
+    found: true,
+    photo_url: photo.replace(' ', '%20'),
+    notices: [
+      expect.objectContaining({
+        code: 'incomplete_member_crosswalk',
+        message: expect.stringContaining('upstream_timeout'),
+      }),
+    ],
+    sources: [expect.objectContaining({ chamber: 'camera' })],
+  });
+});
+
 it('hydrates every senator on a maximum page and resumes before the first unseen identity', async () => {
   const identities = Array.from({ length: 101 }, (_, index) => `${senate}senatore/${4500 + index}`);
   installSparqlFixture((query, chamber) => {

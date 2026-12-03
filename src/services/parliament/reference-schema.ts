@@ -114,7 +114,15 @@ export const referenceRows = {
     .describe('Official legislature dates and datasets.'),
   groups: organizationRow,
   committees: organizationRow,
-  bill_statuses: vocabularyRow,
+  bill_statuses: vocabularyRow
+    .extend({
+      value: z.string().describe('Exact status published by this chamber.'),
+      accepted_by_bill_search: z
+        .boolean()
+        .optional()
+        .describe('Whether this vocabulary applies to bill search for the selected legislature.'),
+    })
+    .describe('Published status and its applicability to a bill search.'),
   question_types: vocabularyRow,
 };
 
@@ -143,7 +151,8 @@ export const referenceOutputSchema = z.strictObject({
       z.array(referenceRows.search_syntax).describe('Search selector guidance.'),
       z.array(referenceRows.legislatures).describe('Official legislature calendar.'),
       z.array(organizationRow).describe('Groups or committees.'),
-      z.array(vocabularyRow).describe('Bill statuses or question types.'),
+      z.array(referenceRows.bill_statuses).describe('Published bill statuses.'),
+      z.array(referenceRows.question_types).describe('Published question types.'),
     ])
     .describe('Rows for the requested reference topic.'),
   limit_applied: z

@@ -18,14 +18,26 @@ import { fetchUpstream, type ParliamentRequest } from './upstream-fetch.js';
 export const chamberSchema = z.enum(['camera', 'senato']).describe('Italian Parliament chamber.');
 export type Chamber = z.infer<typeof chamberSchema>;
 
-/** Identify an unavailable Senate source without swallowing cancellation or query errors. */
-export function isSenateUnavailable(error: unknown, signal: AbortSignal) {
-  return (
-    !signal.aborted &&
-    error instanceof McpError &&
-    error.data?.chamber === 'senato' &&
-    error.data.reason === 'upstream_unavailable'
-  );
+/** Upstream failures eligible for partial coverage when another contributor can answer. */
+export const upstreamPartialReason = z.enum([
+  'upstream_rate_limited',
+  'upstream_unavailable',
+  'upstream_timeout',
+  'upstream_invalid_response',
+  'upstream_response_too_large',
+]);
+export type UpstreamPartialReason = z.infer<typeof upstreamPartialReason>;
+
+/** Read the failure reason without swallowing cancellation or query errors. */
+export function partialFailureReason(error: unknown, signal: AbortSignal) {
+  if (signal.aborted || !(error instanceof McpError)) return;
+  return upstreamPartialReason.safeParse(error.data?.reason).data;
+}
+
+/** Identify a recoverable failure of an optional Senate source. */
+export function senateFallbackReason(error: unknown, signal: AbortSignal) {
+  if (!(error instanceof McpError) || error.data?.chamber !== 'senato') return;
+  return partialFailureReason(error, signal);
 }
 
 const endpoints = {
@@ -60,8 +72,15 @@ export function sourcesFor(chambers: readonly Chamber[]): z.infer<typeof sourceS
 }
 
 const iri = z.string().regex(/^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|^\\`]*$/u);
+const spacedWebLink = /^https?:\/\/[^\s/?#]+[/?#]/iu;
+
+/** Encode the literal spaces found in Camera web links, retaining the published URL spelling. */
+export function encodePublishedLinkSpaces(value: string): string {
+  return spacedWebLink.test(value) ? value.replaceAll(' ', '%20') : value;
+}
+
 const rdfTermSchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.literal('uri'), value: iri }),
+  z.strictObject({ type: z.literal('uri'), value: z.string() }),
   z.strictObject({ type: z.literal('bnode'), value: z.string().min(1) }),
   z.strictObject({
     type: z.literal('literal'),
@@ -94,6 +113,7 @@ export interface AskResult {
 export interface QueryOptions {
   maxResponseBytes?: number;
   raw?: boolean;
+  timeoutMs?: number;
   ttlMs?: number;
 }
 
@@ -111,7 +131,7 @@ const askEnvelope = z
   })
   .transform(({ boolean }) => ({ boolean }));
 
-function parseSelect(payload: unknown): SelectResult | undefined {
+function parseSelect(chamber: Chamber, payload: unknown): SelectResult | undefined {
   const parsed = selectEnvelope.safeParse(payload);
   if (!parsed.success) return;
   const variables = parsed.data.head.vars;
@@ -126,6 +146,16 @@ function parseSelect(payload: unknown): SelectResult | undefined {
       const parsedTerm = rdfTermSchema.safeParse(term);
       if (!parsedTerm.success) return;
       const { type, value } = parsedTerm.data;
+      if (type === 'uri' && !iri.safeParse(value).success) {
+        const encoded = encodePublishedLinkSpaces(value);
+        if (
+          chamber !== 'camera' ||
+          encoded === value ||
+          !iri.safeParse(encoded).success ||
+          !URL.canParse(encoded)
+        )
+          return;
+      }
       const datatype = 'datatype' in parsedTerm.data ? parsedTerm.data.datatype : undefined;
       const language = 'xml:lang' in parsedTerm.data ? parsedTerm.data['xml:lang'] : undefined;
       if (datatype && language) return;
@@ -143,6 +173,8 @@ const pacing = {
 
 const oneHourMs = 3_600_000;
 const deadlineMs = 25_000;
+/** Optional vocabulary must leave a usable primary search result after at most a short wait. */
+export const vocabularyTimeoutMs = 2_000;
 const cacheMaxBytes = 16 * 1024 * 1024;
 // A single upstream result may be as large as the entire serialized result cache.
 const responseMaxBytes = cacheMaxBytes;
@@ -413,8 +445,13 @@ async function query<T>(
   options: QueryOptions,
   parse: (payload: unknown) => T | undefined,
 ): Promise<T> {
-  const { raw = false, ttlMs = oneHourMs, maxResponseBytes = responseMaxBytes } = options;
-  const deadline = AbortSignal.timeout(deadlineMs);
+  const {
+    raw = false,
+    ttlMs = oneHourMs,
+    maxResponseBytes = responseMaxBytes,
+    timeoutMs = deadlineMs,
+  } = options;
+  const deadline = AbortSignal.timeout(timeoutMs);
   const signal = AbortSignal.any([caller, deadline]);
   const startedAt = performance.now();
   const key =
@@ -453,7 +490,7 @@ async function query<T>(
         return result;
       } catch (error) {
         if (!(error instanceof RetryableRequest)) throw error;
-        if (attempt || error.retryAfterMs >= deadlineMs - (performance.now() - startedAt)) {
+        if (attempt || error.retryAfterMs >= timeoutMs - (performance.now() - startedAt)) {
           throw unavailable(chamber, raw, error.status);
         }
         await delay(error.retryAfterMs, undefined, { signal });
@@ -473,7 +510,9 @@ export function select(
   signal: AbortSignal,
   options: QueryOptions = {},
 ): Promise<SelectResult> {
-  return query(chamber, 'select', text, signal, options, parseSelect);
+  return query(chamber, 'select', text, signal, options, (payload) =>
+    parseSelect(chamber, payload),
+  );
 }
 
 /** Retrieve a validated SPARQL ASK result, preserving false. */

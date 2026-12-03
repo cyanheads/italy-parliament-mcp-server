@@ -26,7 +26,9 @@ export const searchBillsInput = z
       .describe(
         'Category of legislative act. Camera only publishes ordinary and constitutional categories, starting with legislature 16.',
       ),
-    status: optionalText('Exact published status of the latest phase.'),
+    status: optionalText(
+      'Exact published status. Consult bill_statuses for the legislature, using Senate from legislature 13 and Camera for earlier terms.',
+    ),
     date_from: dateFilter('Earliest first-phase presentation date, inclusive.'),
     date_to: dateFilter('Latest first-phase presentation date, inclusive.'),
     initiative: z
@@ -58,6 +60,14 @@ const notes = {
   notices: z.array(noticeSchema).describe('Coverage and pagination notices.'),
   sources: z.array(sourceSchema).describe('Official contributing sources.'),
 };
+const lawSchema = z
+  .strictObject({
+    number: z.string().regex(/^\d+$/u).describe('Published law number.'),
+    date: z.iso.date().describe('Published law date.'),
+  })
+  .optional()
+  .describe('Enacted law identified by the Senate index.');
+export type EnactedLaw = NonNullable<z.infer<typeof lawSchema>>;
 const billVoteCursor = z
   .string()
   .nullable()
@@ -70,6 +80,7 @@ export const searchBillsOutput = z.strictObject({
           ...published,
           legislature: legislatureSchema.describe('Published legislature.'),
           short_title: optionalText('Published short title.'),
+          law: lawSchema,
           iter_id: z
             .string()
             .describe('Senate iter URI or the Camera act URI for a Camera-only result.'),
@@ -188,6 +199,7 @@ const foundBill = z.strictObject({
   found: z.literal(true).describe('A phase matched the selector.'),
   legislature_applied: legislatureSchema.describe('Applied legislature.'),
   iter_id: optionalText('Official Senate iter URI.'),
+  law: lawSchema,
   phases: z
     .array(billPhaseSchema.describe('Published legislative phase.'))
     .describe('Phases in official iter order.'),

@@ -23,11 +23,18 @@ import {
 } from './pagination.js';
 import { currentLegislature } from './reference.js';
 import { legislatures } from './reference-data.js';
-import { type Chamber, chamberSchema, sourcesFor } from './sparql-client.js';
+import {
+  type Chamber,
+  chamberSchema,
+  sourcesFor,
+  type UpstreamPartialReason,
+  upstreamPartialReason,
+} from './sparql-client.js';
 import {
   type BillPhase,
   combineCounts,
   invalidVoteData,
+  normalizedOutcome,
   summarizeVotes,
   type VoteFilters,
   type VoteRoot,
@@ -340,7 +347,7 @@ export async function searchVotes(
     ...(bill ? { phases: [bill] } : {}),
     ...(input.date_from ? { date_from: input.date_from } : {}),
     ...(input.date_to ? { date_to: input.date_to } : {}),
-    ...(input.outcome ? { outcome: input.outcome } : {}),
+    ...(input.outcome ? { outcome: normalizedOutcome(input.outcome) } : {}),
     ...(input.kind !== 'any' ? { kinds: [input.kind] } : {}),
   };
   const page = await loadVotePage(
@@ -361,6 +368,17 @@ export async function searchVotes(
     planned.find(({ chamber }) => requested && chamber !== requested.chamber)?.notices ??
     [];
   notices.push(...coverage, ...memberNotices);
+  if (
+    page.covered.includes('camera') &&
+    filter.outcome &&
+    !['approved', 'rejected', '1', '0', 'true', 'false'].includes(filter.outcome)
+  ) {
+    notices.push({
+      code: 'camera_outcome',
+      message:
+        'Camera publishes approved or rejected outcomes. Use approved or rejected, or the exact published value (1 or 0).',
+    });
+  }
   if (page.covered.includes('senato')) notices.push(senateKindNotice());
   if (!page.items.length)
     notices.push({
@@ -478,7 +496,12 @@ type BillVotes = {
 
 /** Resolve final, confidence, and optional paged votes against every phase of a bill. */
 export async function findBillVotes(
-  identity: { legislature: Legislature; phases: readonly { key: string }[]; cameraFallback?: true },
+  identity: {
+    legislature: Legislature;
+    phases: readonly { key: string }[];
+    cameraFallback?: true;
+    cameraFallbackReason?: UpstreamPartialReason;
+  },
   options: BillVoteSelection,
   signal: AbortSignal,
 ): Promise<BillVotes> {
@@ -486,7 +509,7 @@ export async function findBillVotes(
   const { limit_applied, notices } = applyLimit(options.limit, 100);
   const phases = identity.phases.map(({ key }) => parsePhase(key));
   const cursorFilter = { term, phases: phases.map(({ key }) => key), include: 'all_votes' };
-  const cameraFallback = identity.cameraFallback;
+  const { cameraFallback, cameraFallbackReason } = identity;
   const after = options.cursor
     ? decodeCursor(
         options.cursor,
@@ -542,6 +565,7 @@ export async function findBillVotes(
         ? encodeCursor(billTool, cursorFilter, {
             ...page.last,
             ...(cameraFallback && { cameraFallback }),
+            ...(cameraFallbackReason && { cameraFallbackReason }),
           })
         : null,
     },
@@ -550,7 +574,10 @@ export async function findBillVotes(
 }
 
 const billCameraVoteCursor = rootSchema
-  .extend({ cameraFallback: z.literal(true) })
+  .extend({
+    cameraFallback: z.literal(true),
+    cameraFallbackReason: upstreamPartialReason.optional(),
+  })
   .refine(({ key }) => key.startsWith('camera:'));
 const billCameraCursorEnvelope = z.object({
   tool: z.literal(billTool),
@@ -558,7 +585,9 @@ const billCameraCursorEnvelope = z.object({
 });
 
 /** Read the pinned Camera contributor and term before resolving the bill for a vote continuation. */
-export function cameraBillVoteCursorTerm(cursor: string) {
+export function cameraBillVoteCursor(cursor: string) {
   const envelope = billCameraCursorEnvelope.safeParse(peekCursor(cursor));
-  return envelope.success ? parseVoteKey(envelope.data.after.key).legislature : undefined;
+  if (!envelope.success) return;
+  const { key, cameraFallbackReason } = envelope.data.after;
+  return { legislature: parseVoteKey(key).legislature, reason: cameraFallbackReason };
 }

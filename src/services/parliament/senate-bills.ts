@@ -20,13 +20,14 @@ import {
   textField,
   uniqueRecords,
 } from './bill-query.js';
-import type { BillPhase } from './bill-schema.js';
+import type { BillPhase, EnactedLaw } from './bill-schema.js';
 import { canonicalBillPhase, type MemberId, parseBillKey } from './identifiers.js';
 import { select } from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 
 /** A Senate index phase, including its own record URI when the phase belongs to Camera. */
 export interface SenatePhase extends BillPhase {
+  laws?: EnactedLaw[];
   shortTitle?: string;
 }
 
@@ -219,6 +220,8 @@ function readPhase(row: BillBindings, legislature: number): SenatePhase {
   const presented_on = billDate(row, 'presented');
   const status = textField(row, 'status');
   const status_on = billDate(row, 'statusDate');
+  const lawNumber = textField(row, 'lawNumber');
+  const lawDate = billDate(row, 'lawDate');
   const shortTitle = textField(row, 'shortTitle');
   const stageValue = row.stage?.value.toLowerCase().trim();
   const stage =
@@ -241,6 +244,11 @@ function readPhase(row: BillBindings, legislature: number): SenatePhase {
     ...(presented_on && { presented_on }),
     ...(status && { status }),
     ...(status_on && { status_on }),
+    ...(lawNumber &&
+      /^\d+$/u.test(lawNumber) &&
+      lawDate && {
+        laws: [{ number: lawNumber, date: lawDate }],
+      }),
     ...(shortTitle && { shortTitle }),
   };
 }
@@ -259,7 +267,7 @@ export async function readSenateIters(roots: readonly string[], term: number, si
       'senato',
       `PREFIX osr:<${osr}> PREFIX owl:<http://www.w3.org/2002/07/owl#>
       PREFIX iter:<${senateIterPrefix}> SELECT DISTINCT
-      ?root ?phase ?orderRead ?key ?title ?page ?stage ?nature ?initiative ?presented ?status ?statusDate ?shortTitle WHERE {
+      ?root ?phase ?orderRead ?key ?title ?page ?stage ?nature ?initiative ?presented ?status ?statusDate ?shortTitle ?lawNumber ?lawDate WHERE {
         ${orderedPhase('?root', '?phase', 'Read')} FILTER(?root IN (${terms.join(', ')}))
         ?phase osr:fase ?key; osr:titolo ?title .
         OPTIONAL { ?phase owl:sameAs ?page FILTER(REGEX(STR(?page), "^https?://", "i")) }
@@ -267,6 +275,7 @@ export async function readSenateIters(roots: readonly string[], term: number, si
         OPTIONAL { ?phase osr:descrIniziativa ?initiative } OPTIONAL { ?phase osr:dataPresentazione ?presented }
         OPTIONAL { ?phase osr:statoDdl ?status } OPTIONAL { ?phase osr:dataStatoDdl ?statusDate }
         OPTIONAL { ?phase osr:sottotitolo ?shortTitle }
+        OPTIONAL { ?phase osr:numeroLegge ?lawNumber; osr:dataLegge ?lawDate }
       } ORDER BY STR(?root) ?orderRead STR(?phase)`,
       signal,
       billDetailCache,
@@ -281,9 +290,15 @@ export async function readSenateIters(roots: readonly string[], term: number, si
     }
   }
   for (const [root, phases] of byIter) {
+    const byPhase = Map.groupBy(phases, ({ laws: _laws, ...phase }) => JSON.stringify(phase));
+    const merged = [...byPhase.values()].map(([first, ...others]) => {
+      if (!first) invalidBillData('senato');
+      const laws = uniqueRecords([first, ...others].flatMap((phase) => phase.laws ?? []));
+      return laws.length ? { ...first, laws } : first;
+    });
     byIter.set(
       root,
-      uniqueRecords(phases).sort((a, b) => a.order - b.order),
+      merged.sort((a, b) => a.order - b.order),
     );
   }
   return byIter;
@@ -406,7 +421,7 @@ async function hydrateSenateBatch(phases: readonly SenatePhase[], signal: AbortS
     ),
   ]);
   return new Map(
-    phases.map(({ shortTitle: _shortTitle, ...phase }) => {
+    phases.map(({ shortTitle: _shortTitle, laws: _laws, ...phase }) => {
       const rowsOf = (collection: Map<string, BillBindings[]>) => collection.get(phase.uri) ?? [];
       return [
         phase.uri,

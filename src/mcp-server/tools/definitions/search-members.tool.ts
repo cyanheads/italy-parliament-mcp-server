@@ -5,6 +5,7 @@
 
 import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runSearchWithBlankFilterNotice } from '../../../services/parliament/blank-filters.js';
 import {
   memberSearchInputSchema,
   memberSearchOutputSchema,
@@ -45,7 +46,9 @@ export const searchMembersTool = tool('itparl_search_members', {
     },
   ],
   handler(input, ctx) {
-    return searchMembers(input, ctx.signal);
+    return runSearchWithBlankFilterNotice(input, ['group_id', 'query'], (filters) =>
+      searchMembers(filters, ctx.signal),
+    );
   },
   format: formatResult,
 });

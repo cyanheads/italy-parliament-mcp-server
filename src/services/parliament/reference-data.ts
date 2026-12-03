@@ -322,14 +322,15 @@ export const bundledReference = {
       field: 'type',
       match_mode: 'exact',
       example: 'INTERPELLANZA',
-      detail: 'Use a published value from question_types.',
+      detail: 'Match a full published value from question_types case-insensitively.',
     },
     {
       tool: 'itparl_search_bills',
       field: 'status',
       match_mode: 'exact',
       example: 'approvato',
-      detail: 'Use a published value from bill_statuses.',
+      detail:
+        'Use bill_statuses for the legislature. Senate values apply from legislature 13 onward, and Camera values apply to earlier terms.',
     },
   ],
   legislatures,

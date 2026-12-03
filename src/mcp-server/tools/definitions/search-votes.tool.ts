@@ -4,6 +4,7 @@
 
 import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runSearchWithBlankFilterNotice } from '../../../services/parliament/blank-filters.js';
 import { formatResult } from '../../../services/parliament/result-format.js';
 import { searchVotesInput, searchVotesOutput } from '../../../services/parliament/vote-schema.js';
 import { searchVotes } from '../../../services/parliament/votes.js';
@@ -42,7 +43,11 @@ export const searchVotesTool = tool('itparl_search_votes', {
     },
   ],
   handler(input, ctx) {
-    return searchVotes(input, ctx.signal);
+    return runSearchWithBlankFilterNotice(
+      input,
+      ['bill_key', 'date_from', 'date_to', 'member_id', 'outcome'],
+      (filters) => searchVotes(filters, ctx.signal),
+    );
   },
   format: formatResult,
 });

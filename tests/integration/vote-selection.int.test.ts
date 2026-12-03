@@ -3,6 +3,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getVoteTool } from '@/mcp-server/tools/definitions/get-vote.tool.js';
 import { listReferenceTool } from '@/mcp-server/tools/definitions/list-reference.tool.js';
+import { searchVotesTool } from '@/mcp-server/tools/definitions/search-votes.tool.js';
 import { formatResult } from '@/services/parliament/result-format.js';
 import { billFromLabel } from '@/services/parliament/vote-queries.js';
 import {
@@ -71,7 +72,7 @@ it('associates explicit confidence and ODG descriptions with canonical Camera ph
   installVote();
   const result = expectParity(await runToolContract(getVoteTool, { key: vote }));
   expect(result).toHaveProperty('bill', { key: '19:C.3189', basis: 'parsed' });
-  expect(billFromLabel('camera', 19, 'Votazione Fiducia A.C. 2754-A')).toBe('19:C.2754-a');
+  expect(billFromLabel('camera', 19, 'Votazione Fiducia A.C. 2754-A')).toBe('19:C.2754');
   expect(billFromLabel('camera', 19, 'ODG 9/3189/30')).toBe('19:C.3189');
   expect(billFromLabel('camera', 19, 'Votazione Fiducia dl 2750')).toBe('19:C.2750');
   expect(billFromLabel('camera', 19, 'Ddl n. 2886 Votazione questione di fiducia')).toBe(
@@ -80,6 +81,56 @@ it('associates explicit confidence and ODG descriptions with canonical Camera ph
   expect(billFromLabel('camera', 19, 'Votazione fiducia A.C. 3189 e A.C. 4230')).toBeUndefined();
   expect(billFromLabel('camera', 19, 'ODG 8/3189/30')).toBeUndefined();
   expect(billFromLabel('camera', 19, 'ODG 9/3189/30; DDL n. 4230')).toBeUndefined();
+});
+
+it('keeps published Camera phase suffixes and exact lexical outcomes', async () => {
+  expect(billFromLabel('camera', 19, 'DDL 2754-B - VOTO FINALE')).toBe('19:C.2754-b');
+  expect(billFromLabel('camera', 19, 'DDL 2754-bis')).toBe('19:C.2754-bis');
+  const requests = installSparqlFixture(() => []);
+  const result = expectParity(
+    await runToolContract(searchVotesTool, {
+      chamber: 'senato',
+      legislature: 19,
+      outcome: 'Esito speciale',
+    }),
+  );
+  expect(result.items).toEqual([]);
+  expect(requests[0]?.query).toContain('IN ("Esito speciale")');
+});
+
+it('resolves committee texts in Camera descriptions and rejects multiple bills', () => {
+  expect(billFromLabel('camera', 19, 'PDL 2715-A - VOTO FINALE')).toBe('19:C.2715');
+  expect(billFromLabel('camera', 19, 'ODG 9/1632_A/5')).toBe('19:C.1632');
+  expect(billFromLabel('camera', 19, 'PDL 21-B_A - VOTO FINALE')).toBe('19:C.21-b');
+  expect(billFromLabel('camera', 19, 'DDL 2715-A - PDL 3000')).toBeUndefined();
+  expect(billFromLabel('camera', 19, 'PDL 2754 - ODG 9/402_A/1')).toBeUndefined();
+  expect(billFromLabel('camera', 19, 'DDL 2754 - ODG 9/402-A/1')).toBeUndefined();
+  expect(billFromLabel('camera', 19, 'ODG 9/402-B/1 - ODG 9/401-A/1')).toBeUndefined();
+});
+
+it.each([
+  ['camera', ' Approvata ', '"1", "true"'],
+  ['camera', 'RESPINTA', '"0", "false"'],
+  ['senato', 'Approved', '"approvato"'],
+  ['senato', ' Respinto ', '"respinto"'],
+] as const)('uses the published %s outcome for %s', async (chamber, outcome, values) => {
+  const requests = installSparqlFixture(() => []);
+  expectParity(await runToolContract(searchVotesTool, { legislature: 19, chamber, outcome }));
+  expect(requests[0]?.query).toContain(`IN (${values})`);
+});
+
+it('explains an unknown Camera outcome without rejecting an exact Senate filter', async () => {
+  const requests = installSparqlFixture(() => []);
+  const result = expectParity(
+    await runToolContract(searchVotesTool, { legislature: 19, outcome: 'maybe' }),
+  );
+  expect(result.notices).toContainEqual(
+    expect.objectContaining({
+      code: 'camera_outcome',
+      message: expect.stringContaining('approved'),
+    }),
+  );
+  expect(requests.find(({ chamber }) => chamber === 'senato')?.query).toContain('IN ("maybe")');
 });
 
 it('counts withheld secret-ballot participation and retains real attendance discrepancies', async () => {

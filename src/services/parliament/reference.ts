@@ -25,7 +25,14 @@ import {
   referenceOutputSchema,
   referenceRows,
 } from './reference-schema.js';
-import { type Chamber, chamberSchema, select, sourcesFor } from './sparql-client.js';
+import {
+  type Chamber,
+  chamberSchema,
+  partialFailureReason,
+  select,
+  sourcesFor,
+  vocabularyTimeoutMs,
+} from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 
 const name = 'itparl_list_reference';
@@ -234,9 +241,40 @@ async function fetchPage(
     if (!sort.success) throw unavailableReference(chamber);
     const item = organization
       ? normalizeOrganization(chamber, sort.data, legislature)
-      : { chamber, value: sort.data[0], ...(legislature !== undefined && { legislature }) };
+      : {
+          chamber,
+          value: sort.data[0],
+          ...(legislature !== undefined && { legislature }),
+          ...(topic === 'bill_statuses' &&
+            legislature !== undefined && {
+              accepted_by_bill_search:
+                chamber ===
+                (typeof legislature === 'number' && legislature >= 13 ? 'senato' : 'camera'),
+            }),
+        };
     return { sort: sort.data, item };
   });
+}
+
+/** Read the published Senate vocabulary for a modern bill search, if the source can supply it. */
+export async function senateBillStatuses(legislature: number, signal: AbortSignal) {
+  const { body } = vocabulary('senato', 'bill_statuses', legislature);
+  const filter = termFilter('senato', false, legislature);
+  try {
+    const { rows } = await select(
+      'senato',
+      `${prefixes} SELECT DISTINCT (STR(?value) AS ?status) WHERE { ${body} ${filter} } ORDER BY ?status`,
+      signal,
+      { ttlMs, timeoutMs: vocabularyTimeoutMs },
+    );
+    return rows.map(({ status }) => {
+      if (status?.type !== 'literal') throw unavailableReference('senato');
+      return status.value;
+    });
+  } catch (error) {
+    if (!partialFailureReason(error, signal)) throw error;
+    return;
+  }
 }
 
 function compare(left: SourcedRow, right: SourcedRow): number {

@@ -21,7 +21,12 @@ import {
   senateMandate,
   senateMembers,
 } from './member-crosswalk.js';
-import { type Chamber, isSenateUnavailable, type SelectResult } from './sparql-client.js';
+import {
+  type Chamber,
+  encodePublishedLinkSpaces,
+  type SelectResult,
+  senateFallbackReason,
+} from './sparql-client.js';
 
 type Row = SelectResult['rows'][number];
 const url = z
@@ -124,7 +129,7 @@ function pages(rows: Row[]): string[] {
     ...new Set(
       rows.flatMap((row) => {
         const page = url.safeParse(row.page?.value).data;
-        return page ? [page] : [];
+        return page ? [encodePublishedLinkSpaces(page)] : [];
       }),
     ),
   ];
@@ -320,7 +325,8 @@ export async function memberProfiles(
         ];
       }),
     );
-    const photo_url = url.safeParse(identity.photo?.value).data;
+    const photo = url.safeParse(identity.photo?.value).data;
+    const photo_url = photo && encodePublishedLinkSpaces(photo);
     const birth_date = isoDate(identity.born?.value);
     const birth_place = identity.place?.value;
     const publishedDescription = identity.description?.value;
@@ -407,15 +413,15 @@ export async function getMemberProfile(requested: MemberId, signal: AbortSignal)
     const ids = await resolveMemberIds(requested, signal);
     return { ids, profile: await combineMemberProfiles(ids, signal) };
   } catch (error) {
-    if (requested.chamber !== 'camera' || !isSenateUnavailable(error, signal)) throw error;
+    const reason = senateFallbackReason(error, signal);
+    if (requested.chamber !== 'camera' || !reason) throw error;
     const ids: MemberIds = {
       requested,
       camera: requested,
       notices: [
         {
           code: 'incomplete_member_crosswalk',
-          message:
-            'The Senate source could not verify alternate identities and cross-chamber history (upstream_unavailable). The result shows the Camera record.',
+          message: `The Senate source could not verify alternate identities and cross-chamber history (${reason}). The result shows the Camera record.`,
           reference_topic: 'identifiers',
         },
       ],

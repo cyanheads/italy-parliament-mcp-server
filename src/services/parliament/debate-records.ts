@@ -11,7 +11,7 @@ import {
 } from './debate-queries.js';
 import type { DebateRow } from './debate-schema.js';
 import { parseBillKey } from './identifiers.js';
-import type { Chamber } from './sparql-client.js';
+import { type Chamber, encodePublishedLinkSpaces } from './sparql-client.js';
 
 const ocd = 'http://dati.camera.it/ocd/';
 const senate = 'http://dati.senato.it/';
@@ -24,10 +24,12 @@ function grouped(rows: DebateBinding[], chamber: Chamber) {
 }
 
 function publishedUrl(value?: string) {
-  if (!value || !/^https?:\/\/[^\s]+$/iu.test(value)) return;
-  const url = URL.parse(value);
+  if (!value) return;
+  const encoded = encodePublishedLinkSpaces(value);
+  if (!/^https?:\/\/[^\s]+$/iu.test(encoded)) return;
+  const url = URL.parse(encoded);
   return url && (url.hostname === 'camera.it' || url.hostname.endsWith('.camera.it'))
-    ? value
+    ? encoded
     : undefined;
 }
 
@@ -63,6 +65,7 @@ function cameraRecord(
   for (const url of discussionLinks)
     addLink(links, body === 'committee' ? 'bulletin' : 'stenographic', url);
   const speakers = new Map<string, Speaker>();
+  const people = new Set<string>();
   for (const row of interventions) {
     const intervention_id = row.intervention?.value;
     if (!intervention_id) invalidDebateData('camera');
@@ -78,6 +81,7 @@ function cameraRecord(
         .trim();
     const identities: Pick<Speaker, 'kind' | 'name' | 'member_id'>[] = [];
     if (row.deputy) {
+      people.add((row.deputyPerson ?? row.deputy).value);
       const deputy = row.deputy.value.match(/\/deputato\.rdf\/d(r?\d+)_/u)?.[1];
       const name = title || [row.first?.value, row.last?.value].filter(Boolean).join(' ');
       if (!name) invalidDebateData('camera');
@@ -88,6 +92,7 @@ function cameraRecord(
       });
     }
     if (row.government) {
+      people.add((row.governmentPerson ?? row.government).value);
       const name = title || row.governmentName?.value;
       if (!name) invalidDebateData('camera');
       identities.push({ kind: 'government_member', name });
@@ -128,6 +133,7 @@ function cameraRecord(
       }),
     },
     speakers: [...speakers.values()],
+    speaker_count: people.size,
     ...(bills.size === 1 && bill && { bill_key: bill }),
   };
 }
@@ -164,6 +170,7 @@ function senateRecord(root: DebateRoot, details: DebateBinding[]): DebateRow {
       ...(number && { number }),
     },
     senator: { member_id: senatorKey, ...(name && { name }) },
+    speaker_count: 1,
     ...(agenda && {
       agenda_item: {
         key: debateRecordKey('senato', agenda, `${senate}oggettotrattazione/`),

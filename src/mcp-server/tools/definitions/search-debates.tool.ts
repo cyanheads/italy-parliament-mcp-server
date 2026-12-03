@@ -5,6 +5,7 @@
 
 import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runSearchWithBlankFilterNotice } from '../../../services/parliament/blank-filters.js';
 import { debateInput, debateOutput } from '../../../services/parliament/debate-schema.js';
 import { searchDebates } from '../../../services/parliament/debates.js';
 import { formatResult } from '../../../services/parliament/result-format.js';
@@ -12,7 +13,7 @@ import { formatResult } from '../../../services/parliament/result-format.js';
 export const searchDebatesTool = tool('itparl_search_debates', {
   title: 'Search parliamentary debates',
   description:
-    'Find Camera plenary or committee discussions and Senate interventions by legislature, sitting date, bill, or speaker. Title and sitting-key filters search Camera only. Camera results include all identified speakers in each matching discussion, with published record links when available.',
+    'Find Camera plenary or committee discussions and Senate interventions by legislature, sitting date, bill, or speaker. Title and sitting-key filters search Camera only. Camera returns all identified interventions by default. Set speakers to matched with a Camera speaker_id, or none for an empty list. The speaker count and sitting links cover the full record.',
   annotations: { readOnlyHint: true },
   input: debateInput,
   output: debateOutput,
@@ -22,7 +23,7 @@ export const searchDebatesTool = tool('itparl_search_debates', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A filter is invalid or applies only to Camera discussions.',
       recovery:
-        'Check the date interval and the identifiers and legislatures reference topics. Select Camera when filtering by title or sitting key.',
+        'Check the date interval and the identifiers and legislatures reference topics. Select Camera when filtering by title or sitting key. Matched speakers require a Camera speaker_id.',
       thrownBy: 'service',
     },
     {
@@ -41,6 +42,11 @@ export const searchDebatesTool = tool('itparl_search_debates', {
       thrownBy: 'service',
     },
   ],
-  handler: (input, ctx) => searchDebates(input, ctx.signal),
+  handler: (input, ctx) =>
+    runSearchWithBlankFilterNotice(
+      input,
+      ['bill_key', 'query', 'sitting_key', 'speaker_id'],
+      (filters) => searchDebates(filters, ctx.signal),
+    ),
   format: formatResult,
 });

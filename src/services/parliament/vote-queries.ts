@@ -108,11 +108,13 @@ export function invalidVoteData(chamber: Chamber) {
 const labelTail = '( *[.]([ ]+|$)| +[-–] +| *$)';
 const referenceBoundary = '[ ,;:/()–-]';
 const anotherBill = '(DDL +|A[.]?C[.]? *|S[.] *|Disegno di legge n[.]? *)[1-9][0-9]*';
+const committeeTextSuffix = '([-_]A)?';
 
 function cameraLabelPatterns(billNumber: string) {
-  const number = `(${billNumber})`;
+  // The committee text is printed as 2754-A or 2754_A under base act 2754.
+  const number = `(${billNumber})${committeeTextSuffix}`;
   return [
-    `^ *DDL +${number}${labelTail}`,
+    `^ *[DP]DL +${number}${labelTail}`,
     `^ *A[.]?C[.]? *${number}${labelTail}`,
     `^ *Votazione +fiducia +A[.]?C[.]? *${number}${labelTail}`,
     `^ *Votazione +fiducia +D[D]?L +${number}${labelTail}`,
@@ -142,7 +144,7 @@ const labelBill = {
   camera: cameraLabelPatterns(cameraBillNumberPattern).map((pattern) => new RegExp(pattern, 'iu')),
   senato: [new RegExp(senateLabelPattern(billNumberPattern), 'iu')],
 };
-const cameraOtherBill = `(${anotherBill}|DDL +n[.]? *[0-9]+|ODG +9/[0-9]+/)`;
+const cameraOtherBill = `(${anotherBill}|PDL +[0-9]+|DDL +n[.]? *[0-9]+|ODG +9/${cameraBillNumberPattern}${committeeTextSuffix}/)`;
 const laterBill = {
   camera: new RegExp(`(^|${referenceBoundary})${cameraOtherBill}`, 'iu'),
   senato: new RegExp(`(^|${referenceBoundary})${anotherBill}`, 'iu'),
@@ -159,7 +161,9 @@ export function billFromLabel(
     if (!match) continue;
     const number = match[1];
     if (!number || laterBill[chamber].test(label.slice(match[0].length))) return;
-    return chamber === 'camera' ? `${term}:C.${number.toLowerCase()}` : `${term}:S.${number}`;
+    return chamber === 'camera'
+      ? `${term}:C.${number.replace(/-a$/iu, '').toLowerCase()}`
+      : `${term}:S.${number}`;
   }
   return undefined;
 }
@@ -178,7 +182,7 @@ function filterBill(chamber: Chamber, phases: readonly BillPhase[], term: number
   if (!phases.length) return 'FILTER(false)';
   if (chamber === 'senato') return senateBillFilter(phases, term);
   const sameChamber = phases.filter((phase) => phase.chamber === chamber);
-  const numbers = sameChamber.map(({ number }) => number);
+  const numbers = sameChamber.map(({ number }) => number).filter((number) => !/-a$/iu.test(number));
   const choices = phases.flatMap((phase) =>
     phase.chamber === 'camera' && phase.uri ? [`?linked = <${phase.uri}>`] : [],
   );
@@ -211,6 +215,22 @@ function selectedMemberPattern(chamber: Chamber, member: MemberId, term: number)
 
 // Camera publishes YYYYMMDD. Virtuoso can miscompare STR() dates with string literals.
 const cameraDateNumber = '<http://www.w3.org/2001/XMLSchema#integer>(?rawDate)';
+
+/** Resolve documented aliases without changing other case-sensitive publisher literals. */
+export function normalizedOutcome(value: string) {
+  switch (value.toLowerCase()) {
+    case 'approved':
+    case 'approvato':
+    case 'approvata':
+      return 'approved';
+    case 'rejected':
+    case 'respinto':
+    case 'respinta':
+      return 'rejected';
+    default:
+      return value;
+  }
+}
 
 function votePattern(chamber: Chamber, filters: VoteFilters, member?: MemberId) {
   const date = (value: string) =>

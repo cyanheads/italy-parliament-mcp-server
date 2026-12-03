@@ -3,27 +3,23 @@
 import { McpError, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
 import type { Notice } from './pagination.js';
-import { type Chamber, chamberSchema } from './sparql-client.js';
-
-/** Upstream failure reasons that let a both-chamber first page continue with one chamber. */
-const partialReason = z.enum([
-  'upstream_rate_limited',
-  'upstream_unavailable',
-  'upstream_timeout',
-  'upstream_invalid_response',
-  'upstream_response_too_large',
-]);
+import {
+  type Chamber,
+  chamberSchema,
+  partialFailureReason,
+  upstreamPartialReason,
+} from './sparql-client.js';
 
 /** Chamber omitted from a partial page, as pinned in continuation cursors. */
 export const partialCoverageSchema = z.strictObject({
   code: z.literal('partial_source_coverage'),
   chamber: chamberSchema,
-  reason: partialReason,
+  reason: upstreamPartialReason,
 });
 
-function partialNotice(chamber: Chamber, error: unknown): Notice | undefined {
+function partialNotice(chamber: Chamber, error: unknown, signal: AbortSignal): Notice | undefined {
   if (!(error instanceof McpError)) return;
-  const reason = partialReason.safeParse(error.data?.reason).data;
+  const reason = partialFailureReason(error, signal);
   if (!reason) return;
   return {
     code: 'partial_source_coverage',
@@ -54,7 +50,7 @@ export async function readChambers<T>(
       continue;
     }
     const chamber = chambers[index];
-    const notice = chamber && allowPartial && partialNotice(chamber, result.reason);
+    const notice = chamber && allowPartial && partialNotice(chamber, result.reason, signal);
     if (!notice) throw result.reason;
     notices.push(notice);
   }

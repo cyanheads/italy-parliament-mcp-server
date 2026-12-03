@@ -45,10 +45,7 @@ const allChambers = ['camera', 'senato'] as const;
 const batchSize = 25;
 const searchTtlMs = 60 * 60 * 1000;
 const groupKey = /^(camera|senato):([a-zA-Z0-9][a-zA-Z0-9_.-]*)$/u;
-const optionalText = z
-  .string()
-  .transform((value) => value.trim() || undefined)
-  .optional();
+const optionalText = z.string().trim().optional();
 export const memberSearchInputSchema = z.strictObject({
   query: optionalText.describe('Case-insensitive name terms. All terms must appear.'),
   chamber: z.enum(['camera', 'senato', 'both']).default('both').describe('Chamber to search.'),
@@ -59,7 +56,9 @@ export const memberSearchInputSchema = z.strictObject({
     .optional()
     .describe('Restrict to active mandates in the current legislature.'),
   ...pageInputShape,
-  cursor: optionalText.describe('Continue from next_cursor with the same filters.'),
+  cursor: optionalText
+    .transform((value) => value || undefined)
+    .describe('Continue from next_cursor with the same filters.'),
 });
 const memberSummarySchema = memberIdentitySchema.extend({
   chambers: z.array(chamberSchema).describe('Chambers with published mandates.'),

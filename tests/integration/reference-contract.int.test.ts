@@ -14,6 +14,35 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 it.each([
+  ['camera', 12, true],
+  ['camera', 13, false],
+  ['senato', 13, true],
+] as const)(
+  'marks whether %s statuses are used in bill search for legislature %s',
+  async (chamber, legislature, accepted) => {
+    installSparqlFixture(() => [
+      {
+        k0: literal('Approvato'),
+        k1: literal(''),
+        k2: literal(''),
+        k3: literal(''),
+        k4: literal(''),
+        k5: literal(''),
+      },
+    ]);
+    expect(
+      expectParity(
+        await runToolContract(listReferenceTool, {
+          topic: 'bill_statuses',
+          chamber,
+          legislature,
+        }),
+      ),
+    ).toMatchObject({ items: [{ accepted_by_bill_search: accepted }] });
+  },
+);
+
+it.each([
   ['chambers', { chamber: 'camera', endpoint: 'https://dati.camera.it/sparql' }],
   ['vote_positions', { chamber: 'camera', position: 'for' }],
   ['identifiers', { entity: 'member', chamber: 'senato', example: 'senato:32600' }],

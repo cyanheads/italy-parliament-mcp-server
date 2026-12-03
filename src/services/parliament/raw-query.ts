@@ -435,6 +435,7 @@ function readQuery(text: string, chamber: RawInput['chamber'], implicit: Record<
 function prepareRawQuery({ chamber, query: input, limit }: RawInput) {
   const { query, declared, context } = readQuery(input, chamber, prefixes);
   const notices: Notice[] = [];
+  let addedLimit: number | undefined;
   if (query.subType === 'ask' && limit !== undefined)
     unsupported(context, 'ASK does not accept the limit parameter.');
   if (query.subType === 'select') {
@@ -444,6 +445,7 @@ function prepareRawQuery({ chamber, query: input, limit }: RawInput) {
     }
     if (limitOffset?.limit === undefined) {
       const page = applyLimit(limit, maxAddedLimit, defaultLimit);
+      addedLimit = page.limit_applied;
       notices.push(...page.notices);
       query.solutionModifiers.limitOffset = {
         type: 'solutionModifier',
@@ -474,7 +476,7 @@ function prepareRawQuery({ chamber, query: input, limit }: RawInput) {
   }
   const canonical = readQuery(text, chamber, {}).query;
   const window = canonical.solutionModifiers.limitOffset;
-  return { text, form: canonical.subType, notices, window };
+  return { text, form: canonical.subType, notices, window, addedLimit };
 }
 
 /** Execute a validated query against one chamber and preserve its RDF bindings. */
@@ -485,7 +487,7 @@ export async function querySparql(
 ) {
   const { chamber } = input;
   if (signal.aborted) throw requestCancelled('The SPARQL request was cancelled.', { chamber });
-  const { text, form, notices, window } = prepareRawQuery(input);
+  const { text, form, notices, window, addedLimit } = prepareRawQuery(input);
   const metadata = { executed_query: text, notices, sources: sourcesFor([chamber]) };
   const started = performance.now();
   if (form === 'ask') {
@@ -494,6 +496,12 @@ export async function querySparql(
   }
   const result = await select(chamber, text, signal, { raw: true });
   const rowCount = result.rows.length;
+  if (rowCount === addedLimit)
+    notices.push({
+      code: 'server_limit_reached',
+      message: `The result filled the server-added LIMIT ${addedLimit}, and more rows may exist. ${addedLimit < maxAddedLimit ? `Raise limit up to ${maxAddedLimit}, or continue` : 'Continue'} with a stable ORDER BY and an explicit LIMIT with OFFSET or a keyset FILTER.`,
+      reference_topic: 'query_constraints',
+    });
   if (
     window?.limit !== undefined &&
     !window.offset &&

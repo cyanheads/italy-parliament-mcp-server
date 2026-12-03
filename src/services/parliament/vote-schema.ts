@@ -119,7 +119,9 @@ export const searchVotesInput = z
       .enum(['any', ...voteKinds])
       .default('any')
       .describe('Vote classification to match.'),
-    outcome: optionalSelector('Approved, rejected, or an exact published outcome.'),
+    outcome: optionalSelector(
+      'Match approved/approvato/approvata or rejected/respinto/respinta without regard to case, or pass an exact published value. Camera publishes approval (1) and rejection (0).',
+    ),
     member_id: optionalSelector('Chamber-qualified member identifier, such as camera:301558.'),
     ...pageInputShape,
   })

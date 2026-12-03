@@ -14,6 +14,7 @@ import {
   resultText,
   senate,
   uri,
+  withStalledSparql,
 } from './parliament-contract-fixture.js';
 
 const iter = `${senate}iterDdl/60612`;
@@ -32,6 +33,8 @@ const phaseBindings = [
     nature: literal('ordinaria'),
     presented: literal('2026-10-01'),
     status: literal('Presentato'),
+    lawNumber: literal('219'),
+    lawDate: literal('2026-11-27'),
   },
   {
     root: uri(iter),
@@ -48,6 +51,107 @@ const phaseBindings = [
 afterEach(() => vi.unstubAllGlobals());
 
 describe('itparl_search_bills', () => {
+  it('returns generic status recovery at the optional vocabulary deadline', async () => {
+    await withStalledSparql(
+      (query) => query.includes('AS ?status'),
+      1,
+      async (started, expire) => {
+        const pending = runToolContract(searchBillsTool, {
+          legislature: 14,
+          status: 'Stalled vocabulary',
+        });
+        const deadlines = await started;
+        expire();
+        expect(expectParity(await pending)).toMatchObject({
+          items: [],
+          next_cursor: null,
+          notices: [{ code: 'no_matches', reference_topic: 'search_syntax' }],
+        });
+        expect(deadlines).toEqual([2000]);
+      },
+    );
+  });
+
+  it('preserves a generated status vocabulary template failure', async () => {
+    installSparqlFixture((query) =>
+      query.includes('AS ?status') ? new Response(null, { status: 414 }) : [],
+    );
+    const failed = await runToolContract(searchBillsTool, {
+      legislature: 15,
+      status: 'Invalid template fixture',
+    });
+    expect(failed.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'template_error',
+          recovery: { hint: expect.stringContaining('smaller batches') },
+        },
+      },
+    });
+    expect(resultText(failed)).toContain('smaller batches');
+  });
+
+  it.each([200, 504])(
+    'keeps an empty status search when its vocabulary returns HTTP %s',
+    async (status) => {
+      installSparqlFixture((query) => {
+        if (query.includes('AS ?date')) return [];
+        if (status !== 200) return new Response(null, { status });
+        expect(query).toContain('osr:statoDdl');
+        return ['Approvato', 'appr. definit. Legge'].map((value) => ({ status: literal(value) }));
+      });
+      const result = expectParity(
+        await runToolContract(searchBillsTool, {
+          legislature: status === 200 ? 16 : 17,
+          status: 'Approvato definitivamente. Legge',
+        }),
+      );
+      expect(result).toMatchObject({ items: [], next_cursor: null });
+      if (status === 200) {
+        expect(result.notices).toEqual([
+          expect.objectContaining({
+            code: 'status_not_published',
+            reference_topic: 'bill_statuses',
+            message: expect.stringContaining('Approvato, appr. definit. Legge'),
+          }),
+        ]);
+      } else {
+        expect(result.notices).toEqual([expect.objectContaining({ code: 'no_matches' })]);
+      }
+    },
+  );
+
+  it.each([
+    [18, false],
+    [16, true],
+  ] as const)('reconciles law pairs for term %s', async (term, conflicting) => {
+    const root = `${senate}iterDdl/609${term}`;
+    installSparqlFixture((query) => {
+      if (query.includes('AS ?date')) return [{ root: uri(root), date: literal('2026-10-01') }];
+      if (query.includes('?orderRead ?key ?title')) {
+        const phases = phaseBindings.map(({ lawNumber, lawDate, ...phase }) => ({
+          ...phase,
+          root: uri(root),
+          ...(lawNumber &&
+          lawDate &&
+          query.includes('osr:numeroLegge') &&
+          query.includes('osr:dataLegge')
+            ? { lawNumber, lawDate }
+            : {}),
+        }));
+        const first = phases[0]!;
+        return [...phases, { ...first, lawNumber: literal(conflicting ? '220' : '219') }];
+      }
+      throw Error(`Unexpected query ${query}`);
+    });
+    const result = expectParity(await runToolContract(searchBillsTool, { legislature: term }));
+    expect(result).toMatchObject({
+      items: [{ phase_keys: [`${term}:S.2053`, `${term}:C.3189`] }],
+    });
+    if (conflicting) expect(result).not.toHaveProperty('items.0.law');
+    else expect(result).toHaveProperty('items.0.law', { number: '219', date: '2026-11-27' });
+  });
+
   it('reports an oversized curated response with recovery on both response surfaces', async () => {
     const requests = installSparqlFixture(() =>
       Response.json({}, { headers: { 'content-length': '16777217' } }),
@@ -551,6 +655,7 @@ describe('itparl_get_bill', () => {
     const page = await runToolContract(getBillTool, input);
     const data = expectParity(page);
     expect(data).toMatchObject({
+      law: { number: '219', date: '2026-11-27' },
       found: true,
       legislature_applied: 19,
       iter_id: iter,
@@ -623,7 +728,7 @@ describe('itparl_get_bill', () => {
     let unavailable = true;
     const requests = installSparqlFixture((query, chamber) => {
       if (chamber === 'senato') {
-        return unavailable ? new Response(null, { status: 403 }) : [];
+        return unavailable ? new Response(null, { status: 502 }) : [];
       }
       if (query.includes('SELECT DISTINCT ?root ?date')) {
         expect(query).toContain('?root ocd:iniziativa ?publishedInitiative');
@@ -646,7 +751,13 @@ describe('itparl_get_bill', () => {
     const first = expectParity(await runToolContract(searchBillsTool, args));
     expect(first).toMatchObject({
       items: [{ phase_keys: ['17:C.865'] }],
-      notices: [expect.objectContaining({ code: 'partial_source_coverage', chamber: 'senato' })],
+      notices: [
+        expect.objectContaining({
+          code: 'partial_source_coverage',
+          chamber: 'senato',
+          reason: 'upstream_timeout',
+        }),
+      ],
       sources: [expect.objectContaining({ chamber: 'camera' })],
     });
     const mismatched = await runToolContract(searchBillsTool, {
@@ -665,7 +776,13 @@ describe('itparl_get_bill', () => {
     );
     expect(second).toMatchObject({
       items: [{ phase_keys: ['17:C.634'] }],
-      notices: [expect.objectContaining({ code: 'partial_source_coverage', chamber: 'senato' })],
+      notices: [
+        expect.objectContaining({
+          code: 'partial_source_coverage',
+          chamber: 'senato',
+          reason: 'upstream_timeout',
+        }),
+      ],
     });
     const third = expectParity(
       await runToolContract(searchBillsTool, { ...args, cursor: continuation(second) }),
@@ -681,7 +798,7 @@ describe('itparl_get_bill', () => {
     const final = `${camera}votazione.rdf/vs19_753_001`;
     const confidence = `${camera}votazione.rdf/vs19_752_111`;
     const requests = installSparqlFixture((query, chamber) => {
-      if (chamber === 'senato') return new Response(null, { status: 403 });
+      if (chamber === 'senato') return new Response(null, { status: 504 });
       if (query.includes('SELECT DISTINCT ?root ?title'))
         return [{ root: uri(act), title: literal('Conversione in legge') }];
       if (query.includes('AS ?orderDate'))
@@ -705,7 +822,13 @@ describe('itparl_get_bill', () => {
       phases: [{ key: '19:C.3201' }],
       sources: [{ chamber: 'camera' }],
       all_votes: { items: [{ key: 'camera:vs19_753_001' }] },
-      notices: [expect.objectContaining({ code: 'partial_source_coverage', chamber: 'senato' })],
+      notices: [
+        expect.objectContaining({
+          code: 'partial_source_coverage',
+          chamber: 'senato',
+          reason: 'upstream_timeout',
+        }),
+      ],
     });
     expect(first).not.toHaveProperty('iter_id');
     const before = requests.filter(({ chamber }) => chamber === 'senato').length;
@@ -715,6 +838,13 @@ describe('itparl_get_bill', () => {
     expect(second).toMatchObject({
       next_cursor: null,
       sources: [{ chamber: 'camera' }],
+      notices: [
+        expect.objectContaining({
+          code: 'partial_source_coverage',
+          chamber: 'senato',
+          reason: 'upstream_timeout',
+        }),
+      ],
       all_votes: { items: [{ key: 'camera:vs19_752_111' }] },
     });
     expect(requests.filter(({ chamber }) => chamber === 'senato')).toHaveLength(before);

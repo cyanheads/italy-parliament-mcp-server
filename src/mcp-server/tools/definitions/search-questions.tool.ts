@@ -4,6 +4,7 @@
  */
 import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runSearchWithBlankFilterNotice } from '../../../services/parliament/blank-filters.js';
 import { questionInput, questionOutput } from '../../../services/parliament/question-schema.js';
 import { searchQuestions } from '../../../services/parliament/questions.js';
 import { formatResult } from '../../../services/parliament/result-format.js';
@@ -11,7 +12,7 @@ import { formatResult } from '../../../services/parliament/result-format.js';
 export const searchQuestionsTool = tool('itparl_search_questions', {
   title: 'Search parliamentary questions',
   description:
-    'Find Italian parliamentary oversight acts by chamber, legislature, act type, signatory, or presentation date. Recipient office and completion filters search Camera only. Find exact act types in the question_types topic of itparl_list_reference.',
+    'Find Italian parliamentary oversight acts by chamber, legislature, act type, signatory, or presentation date. Recipient office and completion filters search Camera only. Match full act types from the question_types reference case-insensitively.',
   annotations: { readOnlyHint: true },
   input: questionInput,
   output: questionOutput,
@@ -40,6 +41,9 @@ export const searchQuestionsTool = tool('itparl_search_questions', {
       thrownBy: 'service',
     },
   ],
-  handler: (input, ctx) => searchQuestions(input, ctx.signal),
+  handler: (input, ctx) =>
+    runSearchWithBlankFilterNotice(input, ['addressee', 'member_id', 'type'], (filters) =>
+      searchQuestions(filters, ctx.signal),
+    ),
   format: formatResult,
 });

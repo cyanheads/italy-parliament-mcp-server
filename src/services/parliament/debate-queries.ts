@@ -22,6 +22,7 @@ const graph = `FROM <${ocd}>`;
 const senatePrefixes = `PREFIX osr:<${osr}osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>`;
 const prefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<${osr}osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>`;
 const rootPrefixes = { camera: `${ocd}discussione.rdf/`, senato: `${osr}intervento/` };
+const cameraDateNumber = '<http://www.w3.org/2001/XMLSchema#integer>(?day)';
 export const debateAfter = z.strictObject({
   date: z.union([z.literal(''), z.iso.date()]),
   key: z.string().regex(/^(camera|senato):[\w.-]+$/u),
@@ -66,7 +67,7 @@ function billFilter(chamber: Chamber, bill?: BillIdentity) {
     return `?debate ocd:rif_attoCamera ?selectedBill . FILTER(?selectedBill IN (${ids.join(', ')}))`;
   }
   const ids = phases.map(({ uri }) => `<${osr}ddl/${token('senato', uri, `${osr}ddl/`)}>`);
-  return `?root osr:oggetto/osr:relativoA ?selectedBill . FILTER(?selectedBill IN (${ids.join(', ')}))`;
+  return `?root osr:oggetto ?billAgenda . ?billAgenda osr:relativoA ?selectedBill . FILTER(?selectedBill IN (${ids.join(', ')}))`;
 }
 
 function cameraPattern(
@@ -77,8 +78,6 @@ function cameraPattern(
 ) {
   const clauses = [
     '?debate a ocd:dibattito ; ocd:rif_discussione ?root ; ocd:rif_leg ?term . ?root ocd:rif_seduta ?sitting .',
-    'OPTIONAL { ?sitting dc:date ?sittingDay } OPTIONAL { ?debate ocd:startDate ?debateDay }',
-    'BIND(COALESCE(STR(?sittingDay), STR(?debateDay), "") AS ?day)',
   ];
   if (term !== undefined) clauses.push(`FILTER(?term = <${cameraLegislatureUri(term)}>)`);
   if (sitting) clauses.push(`FILTER(?sitting = <${sitting}>)`);
@@ -103,6 +102,28 @@ function senatePattern(term?: Legislature, speaker?: MemberId) {
   ].join(' ');
 }
 
+function cameraDatePattern(input: DebateInput, after: DebateAfter | undefined, last: string) {
+  // Virtuoso can misproject a COALESCE of optional dates in a sorted, filtered root query.
+  const missingSitting = 'FILTER NOT EXISTS { ?sitting dc:date ?publishedDay }';
+  const undated = `${missingSitting} FILTER NOT EXISTS { ?debate ocd:startDate ?startDay }`;
+  const bounded = input.date_from !== undefined || input.date_to !== undefined;
+  if (after && !after.date)
+    return bounded ? 'FILTER(false)' : `${undated} FILTER(STR(?root) < ${last})`;
+
+  const dated = `{ ?sitting dc:date ?day } UNION { ?debate ocd:startDate ?day . ${missingSitting} }`;
+  const clauses = [bounded ? dated : `${dated} UNION { ${undated} }`];
+  const date = (iso: string) => Number(iso.replaceAll('-', ''));
+  if (input.date_from) clauses.push(`FILTER(${cameraDateNumber} >= ${date(input.date_from)})`);
+  if (input.date_to) clauses.push(`FILTER(${cameraDateNumber} <= ${date(input.date_to)})`);
+  if (after) {
+    const day = date(after.date);
+    clauses.push(
+      `FILTER(${bounded ? '' : '!BOUND(?day) || '}${cameraDateNumber} < ${day} || (${cameraDateNumber} = ${day} && STR(?root) < ${last}))`,
+    );
+  }
+  return clauses.join(' ');
+}
+
 /** Read one extra root per source for continuation, without expanding speakers or documents. */
 export async function selectDebateRoots(
   chamber: Chamber,
@@ -119,15 +140,18 @@ export async function selectDebateRoots(
       : senatePattern(filters.term, filters.speaker),
     billFilter(chamber, filters.bill),
   ];
-  const day = camera ? '?day' : 'COALESCE(STR(?day), "")';
-  const date = (iso: string) => rdfLiteral(camera ? iso.replaceAll('-', '') : iso);
-  if (input.date_from) clauses.push(`FILTER(${day} >= ${date(input.date_from)})`);
-  if (input.date_to) clauses.push(`FILTER(${day} != "" && ${day} <= ${date(input.date_to)})`);
-  if (after) {
-    const last = rdfLiteral(rootPrefixes[chamber] + after.key.slice(chamber.length + 1));
-    clauses.push(
-      `FILTER(${day} < ${date(after.date)} || (${day} = ${date(after.date)} && STR(?root) < ${last}))`,
-    );
+  const last = after ? rdfLiteral(rootPrefixes[chamber] + after.key.slice(chamber.length + 1)) : '';
+  const day = camera ? cameraDateNumber : 'COALESCE(STR(?day), "")';
+  if (camera) {
+    clauses.push(cameraDatePattern(input, after, last));
+  } else {
+    if (input.date_from) clauses.push(`FILTER(${day} >= ${rdfLiteral(input.date_from)})`);
+    if (input.date_to)
+      clauses.push(`FILTER(${day} != "" && ${day} <= ${rdfLiteral(input.date_to)})`);
+    if (after) {
+      const date = rdfLiteral(after.date);
+      clauses.push(`FILTER(${day} < ${date} || (${day} = ${date} && STR(?root) < ${last}))`);
+    }
   }
   const { rows } = await select(
     chamber,
@@ -202,7 +226,7 @@ export async function cameraInterventions(roots: DebateRoot[], signal: AbortSign
     const page = await select(
       'camera',
       `${prefixes}
-      SELECT DISTINCT ?root ?intervention ?deputy ?government ?title ?url ?first ?last ?governmentName ${graph} WHERE {
+      SELECT DISTINCT ?root ?intervention ?deputy ?government ?title ?url ?first ?last ?governmentName ?deputyPerson ?governmentPerson ${graph} WHERE {
         { SELECT DISTINCT ?root ?intervention WHERE {
           ?root ocd:rif_intervento ?intervention . FILTER(?root IN (${ids}))
           ${after && `FILTER(CONCAT(STR(?root), "|", STR(?intervention)) > ${rdfLiteral(after)})`}
@@ -210,10 +234,12 @@ export async function cameraInterventions(roots: DebateRoot[], signal: AbortSign
         OPTIONAL {
           ?intervention ocd:rif_deputato ?deputy .
           OPTIONAL { ?deputy foaf:firstName ?first ; foaf:surname ?last }
+          OPTIONAL { ?deputy ocd:rif_persona ?deputyPerson }
         }
         OPTIONAL {
           ?intervention ocd:rif_membroGoverno ?government .
           OPTIONAL { ?government rdfs:label ?governmentName }
+          OPTIONAL { ?government ocd:rif_persona ?governmentPerson }
         }
         OPTIONAL { ?intervention dc:title ?title }
         OPTIONAL { ?intervention dc:relation ?url }

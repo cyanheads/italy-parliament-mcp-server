@@ -16,6 +16,7 @@ import {
 import type {
   BillPhase,
   BillSelector,
+  EnactedLaw,
   SearchBillsInput,
   SearchBillsResult,
 } from './bill-schema.js';
@@ -36,7 +37,7 @@ import {
 } from './identifiers.js';
 import { type MemberIds, resolveMemberIds } from './member-crosswalk.js';
 import { applyLimit, decodeCursor, encodeCursor, type Notice, peekCursor } from './pagination.js';
-import { currentLegislature } from './reference.js';
+import { currentLegislature, senateBillStatuses } from './reference.js';
 import { legislatures } from './reference-data.js';
 import {
   hydrateSenateBills,
@@ -45,9 +46,15 @@ import {
   searchSenateBills,
   senateSignedBills,
 } from './senate-bills.js';
-import { type Chamber, isSenateUnavailable, sourcesFor } from './sparql-client.js';
+import {
+  type Chamber,
+  senateFallbackReason,
+  sourcesFor,
+  type UpstreamPartialReason,
+  upstreamPartialReason,
+} from './sparql-client.js';
 import { searchTerms } from './sparql-literal.js';
-import { cameraBillVoteCursorTerm, findBillVotes } from './votes.js';
+import { cameraBillVoteCursor, findBillVotes } from './votes.js';
 
 const toolName = 'itparl_search_bills';
 const chambers = ['camera', 'senato'] as const;
@@ -56,11 +63,13 @@ const afterSchema = z.strictObject({
   legislature: legislatureSchema,
   order: z.tuple([z.union([z.literal(''), z.iso.date()]), z.string()]),
   cameraFallback: z.literal(true).optional(),
+  cameraFallbackReason: upstreamPartialReason.optional(),
 });
 const cameraCursorNumber = new RegExp(`^${cameraBillNumberPattern}$`, 'u');
 
 export interface BillIdentity {
   cameraFallback?: true;
+  cameraFallbackReason?: UpstreamPartialReason;
   iter_id?: string;
   legislature: Legislature;
   notices: Notice[];
@@ -84,11 +93,11 @@ function cameraOnlyNotice(term: Legislature): Notice {
 }
 
 /** Report the Camera collection used when the Senate bill index is unavailable. */
-function cameraFallbackNotice(): Notice {
+function cameraFallbackNotice(reason: UpstreamPartialReason = 'upstream_unavailable'): Notice {
   return {
     code: 'partial_source_coverage',
     chamber: 'senato',
-    reason: 'upstream_unavailable',
+    reason,
     message:
       'The Senate source could not complete the bill request. Only Camera records are covered. Restart without a cursor to retry Senate.',
   };
@@ -140,6 +149,7 @@ function cursorStart(cursor: string, filters: BillFilters, selectedTerm: Legisla
       if (term === undefined || state.legislature !== term) return false;
       const modern = modernTerm(term);
       if (state.cameraFallback && !modern) return false;
+      if (state.cameraFallbackReason && !state.cameraFallback) return false;
       const senate = modern && !state.cameraFallback;
       const prefix = senate ? senateIterPrefix : `${cameraActPrefix}${term}_`;
       const key = state.order[1];
@@ -169,6 +179,11 @@ function phaseChunks(uris: Iterable<string>, term: Legislature) {
   return batches;
 }
 
+function iterLaw(phases: readonly (BillPhase & { laws?: EnactedLaw[] })[]) {
+  const pairs = uniqueRecords(phases.flatMap(({ laws }) => laws ?? []));
+  return pairs.length === 1 ? pairs[0] : undefined;
+}
+
 function summaries(
   ordered: readonly BillOrder[],
   phases: Map<string, BillPhase[]>,
@@ -182,6 +197,7 @@ function summaries(
     if (!all || !first || !last) invalidBillData(chamber);
     const { title, nature, initiative, presented_on } = first;
     const { status, status_on } = last;
+    const law = iterLaw(all);
     const short_title =
       'shortTitle' in first && typeof first.shortTitle === 'string' ? first.shortTitle : undefined;
     const records = all.flatMap(({ key, uri, page_url, chamber }) => {
@@ -201,6 +217,7 @@ function summaries(
       ...(presented_on && { presented_on }),
       ...(status && { status }),
       ...(status_on && { status_on }),
+      ...(law && { law }),
       records: uniqueRecords(records),
     };
   });
@@ -258,6 +275,7 @@ export async function searchBills(
   const canFallback =
     filters.origin !== 'senato' && member?.chamber !== 'senato' && !filters.status;
   let cameraFallback = saved?.cameraFallback;
+  let cameraFallbackReason = saved?.cameraFallbackReason;
   const sources: Chamber[] = [];
   let ordered: BillOrder[] = [];
   let items: SearchBillsResult['items'] = [];
@@ -283,14 +301,17 @@ export async function searchBills(
       if (result.ids) notices.push(...result.ids.notices);
       if (result.ids?.camera) sources.push('camera');
     } catch (error) {
-      if (saved || !canFallback || !isSenateUnavailable(error, signal)) throw error;
+      cameraFallbackReason = senateFallbackReason(error, signal);
+      if (saved || !canFallback || !cameraFallbackReason) throw error;
       cameraFallback = true;
     }
   }
   if (!modern || cameraFallback) {
     if (cameraFallback && !canFallback)
       throw invalidBillCursor('The filters require the Senate bill index.');
-    notices.push(cameraFallback ? cameraFallbackNotice() : cameraOnlyNotice(legislature));
+    notices.push(
+      cameraFallback ? cameraFallbackNotice(cameraFallbackReason) : cameraOnlyNotice(legislature),
+    );
     const ids = member?.chamber === 'senato' ? await resolveMemberIds(member, signal) : undefined;
     if (ids) {
       notices.push(...ids.notices);
@@ -327,13 +348,26 @@ export async function searchBills(
       sources.unshift('camera');
     }
   }
-  if (!items.length && !notices.some(({ code }) => code === 'bill_nature_coverage'))
-    notices.push({
-      code: 'no_matches',
-      message:
-        'No bills match these filters. Try fewer Italian title terms or broaden the date, legislature, or status filters.',
-      reference_topic: 'search_syntax',
-    });
+  if (!items.length && !notices.some(({ code }) => code === 'bill_nature_coverage')) {
+    const statuses =
+      modern && !saved && filters.status && sources.includes('senato')
+        ? await senateBillStatuses(legislature, signal)
+        : undefined;
+    notices.push(
+      statuses?.length && filters.status && !statuses.includes(filters.status)
+        ? {
+            code: 'status_not_published',
+            message: `The status "${filters.status}" is not published by Senate for legislature ${legislature}. Published values: ${statuses.join(', ')}.`,
+            reference_topic: 'bill_statuses',
+          }
+        : {
+            code: 'no_matches',
+            message:
+              'No bills match these filters. Try fewer Italian title terms or broaden the date, legislature, or status filters.',
+            reference_topic: 'search_syntax',
+          },
+    );
+  }
   const order = ordered.length > limit_applied ? ordered[limit_applied - 1] : undefined;
   return {
     items,
@@ -346,6 +380,7 @@ export async function searchBills(
           legislature,
           order,
           ...(cameraFallback && { cameraFallback }),
+          ...(cameraFallbackReason && { cameraFallbackReason }),
         })
       : null,
   };
@@ -366,6 +401,7 @@ export async function lookupBill(
   selector: BillSelector,
   signal: AbortSignal,
   fallback: 'allow' | 'pin' | 'deny' = 'allow',
+  pinnedReason?: UpstreamPartialReason,
 ): Promise<{
   key: string;
   identity: BillIdentity | null;
@@ -405,6 +441,7 @@ export async function lookupBill(
   if (fallback === 'pin' && !cameraSelector)
     throw invalidBillCursor('The Camera continuation requires a Camera bill key.');
   let unavailable: unknown;
+  let cameraFallbackReason = pinnedReason;
   if (fallback !== 'pin' && (isSenateUri || (term !== undefined && modernTerm(term)))) {
     try {
       const iter = await resolveSenateIter(
@@ -431,8 +468,8 @@ export async function lookupBill(
         };
       }
     } catch (error) {
-      if (fallback !== 'allow' || !cameraSelector || !isSenateUnavailable(error, signal))
-        throw error;
+      cameraFallbackReason = senateFallbackReason(error, signal);
+      if (fallback !== 'allow' || !cameraSelector || !cameraFallbackReason) throw error;
       unavailable = error;
       sources.length = 0;
     }
@@ -442,7 +479,7 @@ export async function lookupBill(
     sources.push('camera');
     if (!modernTerm(term)) notices.push(cameraOnlyNotice(term));
     const cameraFallback = fallback === 'pin' || unavailable !== undefined;
-    if (cameraFallback) notices.push(cameraFallbackNotice());
+    if (cameraFallback) notices.push(cameraFallbackNotice(cameraFallbackReason));
     const phases = [...(await readCameraBills([key], signal)).values()];
     if (phases.length)
       return {
@@ -455,6 +492,7 @@ export async function lookupBill(
           sources,
           notices,
           ...(cameraFallback && { cameraFallback: true }),
+          ...(cameraFallbackReason && { cameraFallbackReason }),
         },
       };
     if (unavailable !== undefined) throw unavailable;
@@ -467,6 +505,7 @@ async function hydrateBill(identity: BillIdentity, signal: AbortSignal) {
   const { phases, legislature, iter_id } = identity;
   const sources = [...identity.sources];
   const notices = [...identity.notices];
+  const law = iterLaw(phases);
   const cameraKeys = phases.filter((phase) => phase.chamber === 'camera').map(({ key }) => key);
   if (cameraKeys.length && !sources.includes('camera')) sources.push('camera');
   const readCameraDetails = async () => {
@@ -508,6 +547,7 @@ async function hydrateBill(identity: BillIdentity, signal: AbortSignal) {
     phases: hydrated,
     legislature_applied: legislature,
     ...(iter_id && { iter_id }),
+    ...(law && { law }),
     notices,
     sources,
   };
@@ -520,15 +560,15 @@ export async function getBill(
   signal: AbortSignal,
 ) {
   const cursor = options.cursor;
-  const pinnedTerm = cursor ? cameraBillVoteCursorTerm(cursor) : undefined;
+  const pinned = cursor ? cameraBillVoteCursor(cursor) : undefined;
   const { key, identity, sources, notices } = await lookupBill(
-    { ...selector, legislature: selector.legislature ?? pinnedTerm },
+    { ...selector, legislature: selector.legislature ?? pinned?.legislature },
     signal,
-    pinnedTerm !== undefined ? 'pin' : cursor ? 'deny' : 'allow',
+    pinned ? 'pin' : cursor ? 'deny' : 'allow',
+    pinned?.reason,
   );
   if (!identity) {
-    if (pinnedTerm !== undefined)
-      throw invalidBillCursor('The Camera bill is unavailable for this continuation.');
+    if (pinned) throw invalidBillCursor('The Camera bill is unavailable for this continuation.');
     return {
       found: false as const,
       key,
@@ -563,14 +603,10 @@ export async function getBill(
   try {
     return await readDetails(identity);
   } catch (error) {
-    if (
-      cursor ||
-      identity.cameraFallback ||
-      parseBillKey(key).chamber !== 'camera' ||
-      !isSenateUnavailable(error, signal)
-    )
+    const reason = senateFallbackReason(error, signal);
+    if (cursor || identity.cameraFallback || parseBillKey(key).chamber !== 'camera' || !reason)
       throw error;
-    const { identity: fallback } = await lookupBill({ key }, signal, 'pin');
+    const { identity: fallback } = await lookupBill({ key }, signal, 'pin', reason);
     if (!fallback) throw error;
     return readDetails(fallback);
   }

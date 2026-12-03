@@ -40,6 +40,45 @@ export function installSparqlFixture(fixture: Fixture) {
   return requests;
 }
 
+/** Stall selected queries and expose their active transport deadlines to the test. */
+export async function withStalledSparql(
+  shouldStall: (query: string) => boolean,
+  count: number,
+  check: (started: Promise<number[]>, expire: () => void) => Promise<void>,
+) {
+  const started = Promise.withResolvers<number[]>();
+  const deadlines: { timeout: number; controller: AbortController }[] = [];
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+    const controller = new AbortController();
+    deadlines.push({ timeout: ms, controller });
+    return controller.signal;
+  });
+  let stalled = 0;
+  const expire = () => {
+    for (const { controller } of deadlines)
+      controller.abort(new DOMException('Fixture deadline expired', 'TimeoutError'));
+  };
+  vi.stubGlobal('fetch', (url: URL, init: RequestInit) => {
+    const query = (init.body instanceof URLSearchParams ? init.body : url.searchParams).get(
+      'query',
+    );
+    if (!query || !shouldStall(query))
+      return Promise.resolve(Response.json({ head: { vars: [] }, results: { bindings: [] } }));
+    const signal = init.signal;
+    if (!signal) throw new Error('Expected a transport signal');
+    if (++stalled === count) started.resolve(deadlines.slice(-count).map(({ timeout }) => timeout));
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  try {
+    await check(started.promise, expire);
+  } finally {
+    expire();
+    timeout.mockRestore();
+  }
+}
+
 export function resultText(result: Awaited<ReturnType<typeof runToolContract>>) {
   return result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n');
 }

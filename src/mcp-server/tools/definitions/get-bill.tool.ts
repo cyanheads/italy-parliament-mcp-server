@@ -12,7 +12,7 @@ import { formatResult } from '../../../services/parliament/result-format.js';
 export const getBillTool = tool('itparl_get_bill', {
   title: 'Trace an Italian Parliament bill',
   description:
-    'Trace a bill through its ordered chamber phases with published texts, signatures, rapporteurs, committee assignments, status history, and final or confidence votes. Accepts a phase key such as 19:C.3189, an unqualified number such as S.2053, or an official phase URI. Pass include: ["all_votes"] to page through associated votes including amendment votes.',
+    'Trace a bill through its ordered chamber phases with published texts, signatures, rapporteurs, committee assignments, status history, final or confidence votes, and the enacted law number and date when published. Accepts a phase key such as 19:C.3189, an unqualified number such as S.2053, or an official phase URI. Pass include: ["all_votes"] to page through associated votes including amendment votes.',
   annotations: { readOnlyHint: true },
   input: getBillInput,
   output: getBillOutput,

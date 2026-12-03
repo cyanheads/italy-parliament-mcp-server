@@ -6,6 +6,7 @@ import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { searchBills } from '../../../services/parliament/bill-index.js';
 import { searchBillsInput, searchBillsOutput } from '../../../services/parliament/bill-schema.js';
+import { runSearchWithBlankFilterNotice } from '../../../services/parliament/blank-filters.js';
 import { formatResult } from '../../../services/parliament/result-format.js';
 
 /** Look up legislative iters using title terms and structured bill filters. */
@@ -43,7 +44,11 @@ export const searchBillsTool = tool('itparl_search_bills', {
     },
   ],
   handler(input, ctx) {
-    return searchBills(input, ctx.signal);
+    return runSearchWithBlankFilterNotice(
+      input,
+      ['date_from', 'date_to', 'member_id', 'query', 'status'],
+      (filters) => searchBills(filters, ctx.signal),
+    );
   },
   format: formatResult,
 });
