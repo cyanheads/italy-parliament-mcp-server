@@ -22,6 +22,7 @@ import { searchTerms } from './sparql-literal.js';
 const toolName = 'itparl_search_debates';
 const pageState = z.strictObject({
   legislature: legislatureSchema.optional(),
+  cameraFallback: z.literal(true).optional(),
   active: z.array(chamberSchema).min(1).max(2),
   missing: z
     .array(
@@ -125,6 +126,11 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
           ...(lookupTerm !== undefined && { legislature: lookupTerm }),
         },
         signal,
+        state?.cameraFallback
+          ? 'pin'
+          : state || input.chamber === 'senato' || speaker?.chamber === 'senato'
+            ? 'deny'
+            : 'allow',
       )
     : undefined;
   const bill = lookup?.identity ?? undefined;
@@ -250,7 +256,13 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
     sources: sourcesFor(active),
     ...(term !== undefined && { legislature_applied: term }),
     next_cursor: merged.hasMore
-      ? encodeCursor(toolName, filters, { active, missing, legislature: term, ...positions })
+      ? encodeCursor(toolName, filters, {
+          active,
+          missing,
+          legislature: term,
+          ...(bill?.cameraFallback && { cameraFallback: true }),
+          ...positions,
+        })
       : null,
   };
 }

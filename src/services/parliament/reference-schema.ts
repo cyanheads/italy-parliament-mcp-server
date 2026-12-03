@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { legislatureSchema } from './identifiers.js';
 import { noticeSchema, pageInputShape } from './pagination.js';
 import { chamberSchema, sourceSchema } from './sparql-client.js';
+import { votePositions } from './vote-schema.js';
 
 const organizationRow = z
   .strictObject({
@@ -56,18 +57,7 @@ export const referenceRows = {
         .string()
         .optional()
         .describe('Official reason paired with the vote position.'),
-      position: z
-        .enum([
-          'for',
-          'against',
-          'abstained',
-          'leave_or_mission',
-          'did_not_take_part',
-          'presiding',
-          'present_not_voting',
-          'other',
-        ])
-        .describe('Position returned by vote tools.'),
+      position: z.enum(votePositions).describe('Position returned by vote tools.'),
     })
     .describe('Mapping from a published roll-call position.'),
   identifiers: z
@@ -128,24 +118,7 @@ export const referenceRows = {
   question_types: vocabularyRow,
 };
 
-type Topic = keyof typeof referenceRows;
-const topics = z.enum(referenceRowsToTopics());
-
-function referenceRowsToTopics(): Record<Topic, Topic> {
-  return {
-    chambers: 'chambers',
-    vote_positions: 'vote_positions',
-    identifiers: 'identifiers',
-    query_constraints: 'query_constraints',
-    prefixes: 'prefixes',
-    search_syntax: 'search_syntax',
-    legislatures: 'legislatures',
-    groups: 'groups',
-    committees: 'committees',
-    bill_statuses: 'bill_statuses',
-    question_types: 'question_types',
-  };
-}
+const topics = z.keyof(z.strictObject(referenceRows));
 
 export const referenceInputSchema = z.strictObject({
   topic: topics.describe('Reference table to list.'),

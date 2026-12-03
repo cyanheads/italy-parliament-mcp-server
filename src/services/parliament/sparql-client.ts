@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   internalError,
+  McpError,
   rateLimited,
   requestCancelled,
   serviceUnavailable,
@@ -16,6 +17,16 @@ import { fetchUpstream, type ParliamentRequest } from './upstream-fetch.js';
 
 export const chamberSchema = z.enum(['camera', 'senato']).describe('Italian Parliament chamber.');
 export type Chamber = z.infer<typeof chamberSchema>;
+
+/** Identify an unavailable Senate source without swallowing cancellation or query errors. */
+export function isSenateUnavailable(error: unknown, signal: AbortSignal) {
+  return (
+    !signal.aborted &&
+    error instanceof McpError &&
+    error.data?.chamber === 'senato' &&
+    error.data.reason === 'upstream_unavailable'
+  );
+}
 
 const endpoints = {
   camera: 'https://dati.camera.it/sparql',
@@ -214,10 +225,16 @@ function invalidResponse(chamber: Chamber) {
   });
 }
 
-function unavailable(chamber: Chamber, status?: number) {
+function unavailable(chamber: Chamber, raw: boolean, status?: number) {
   return serviceUnavailable(`The ${chamber} SPARQL endpoint is unavailable.`, {
     chamber,
     reason: 'upstream_unavailable',
+    ...(!raw && {
+      retryable: true,
+      recovery: {
+        hint: 'Retry when the chamber endpoint is available or select the other chamber where supported.',
+      },
+    }),
     ...(status !== undefined && { status }),
   });
 }
@@ -324,7 +341,7 @@ async function fetchQuery(
       prefix = await readBody(response.body, diagnosticMaxBytes, 'prefix');
     } catch {
       signal.throwIfAborted();
-      throw unavailable(chamber, status);
+      throw unavailable(chamber, raw, status);
     }
     if (status === 400 && /^\s*Virtuoso 37000 Error SP030\b/u.test(prefix ?? '')) {
       throw rejected(chamber, raw, 'query_syntax', 'Virtuoso SP030 syntax error.');
@@ -360,7 +377,7 @@ async function fetchQuery(
       recovery: { hint: 'Narrow the query or split its selectors into smaller batches.' },
     });
   }
-  if (!response.ok || mime === 'text/html') throw unavailable(chamber, status);
+  if (!response.ok || mime === 'text/html') throw unavailable(chamber, raw, status);
   if (!json) throw invalidResponse(chamber);
   const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
   const length = response.headers.get('content-length');
@@ -437,7 +454,7 @@ async function query<T>(
       } catch (error) {
         if (!(error instanceof RetryableRequest)) throw error;
         if (attempt || error.retryAfterMs >= deadlineMs - (performance.now() - startedAt)) {
-          throw unavailable(chamber, error.status);
+          throw unavailable(chamber, raw, error.status);
         }
         await delay(error.retryAfterMs, undefined, { signal });
       }

@@ -1,4 +1,7 @@
-/** @fileoverview Search parliamentary members by name, legislature, and group. */
+/**
+ * @fileoverview Search parliamentary members by name, legislature, and group.
+ * @module mcp-server/tools/definitions/search-members
+ */
 
 import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -31,6 +34,14 @@ export const searchMembersTool = tool('itparl_search_members', {
       when: 'The cursor is malformed or belongs to different filters.',
       recovery:
         'Pass the previous next_cursor with the same search filters or omit cursor to restart.',
+    },
+    {
+      reason: 'upstream_rate_limited',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'A chamber SPARQL endpoint rate limited the request.',
+      recovery: 'Wait for the reported retry interval before sending the request again.',
+      retryable: true,
+      thrownBy: 'service',
     },
   ],
   handler(input, ctx) {

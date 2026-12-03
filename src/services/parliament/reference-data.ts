@@ -160,6 +160,7 @@ export const bundledReference = {
     { chamber: 'camera', published_position: 'Favorevole', position: 'for' },
     { chamber: 'camera', published_position: 'Contrario', position: 'against' },
     { chamber: 'camera', published_position: 'Astensione', position: 'abstained' },
+    { chamber: 'camera', published_position: 'Ha votato', position: 'voted_direction_withheld' },
     {
       chamber: 'camera',
       published_position: 'Non ha votato',
@@ -197,7 +198,7 @@ export const bundledReference = {
     {
       entity: 'bill',
       chamber: 'senato',
-      key_pattern: '<legislature>:S.<number>',
+      key_pattern: '<legislature>:S.<number> or A.S. <number>',
       uri_pattern: 'http://dati.senato.it/ddl/<idFase>',
       example: '19:S.1822',
       example_source_url: 'https://dati.senato.it/ddl/59945.html',
@@ -205,7 +206,7 @@ export const bundledReference = {
     {
       entity: 'bill',
       chamber: 'camera',
-      key_pattern: '<legislature>:C.<number>',
+      key_pattern: '<legislature>:C.<number> or A.C. <number>',
       uri_pattern: 'http://dati.camera.it/ocd/attocamera.rdf/ac<legislature>_<number>',
       example: '19:C.3189',
       example_source_url: 'https://dati.camera.it/ocd/attocamera.rdf/ac19_3189',
@@ -229,7 +230,7 @@ export const bundledReference = {
     {
       entity: 'vote',
       chamber: 'camera',
-      key_pattern: 'camera:vs<legislature>_<sitting>_<vote>',
+      key_pattern: 'camera:vs<legislature>_<sitting>_<vote> or vs<legislature>_<sitting>_<vote>',
       uri_pattern: 'http://dati.camera.it/ocd/votazione.rdf/vs<legislature>_<sitting>_<vote>',
       example: 'camera:vs19_753_001',
       example_source_url: 'https://dati.camera.it/ocd/votazione.rdf/vs19_753_001',
@@ -250,13 +251,22 @@ export const bundledReference = {
       example: 'camera:301558',
       example_source_url: 'https://dati.camera.it/ocd/persona.rdf/p301558',
     },
+    {
+      entity: 'member',
+      chamber: 'camera',
+      key_pattern: 'camera:pr<historical person id>',
+      uri_pattern:
+        'http://dati.camera.it/ocd/persona.rdf/pr<historical person id> or http://dati.camera.it/ocd/deputato.rdf/dr<historical person id>_<legislature>',
+      example: 'camera:pr4189',
+      example_source_url: 'https://dati.camera.it/ocd/persona.rdf/pr4189',
+    },
   ],
   query_constraints: [
     {
       chamber: 'camera',
       constraint: 'dialect',
       detail:
-        'SPARQL 1.1. SELECT and ASK, including VALUES, BIND and SAMPLE. GRAPH accepts only the published Camera base, iter and votazioni graphs. Use the base graph to avoid duplicate rdf:type matches.',
+        'SPARQL 1.1. SELECT and ASK support VALUES, BIND, SAMPLE, GROUP_CONCAT, EXISTS, NOT EXISTS, MINUS, NOT IN, COALESCE, IF, CONCAT, SUBSTR, STRLEN, YEAR, MONTH and expressions in GROUP BY. GRAPH accepts only the published Camera base, iter and votazioni graphs. Use the base graph to avoid duplicate rdf:type matches.',
     },
     {
       chamber: 'senato',

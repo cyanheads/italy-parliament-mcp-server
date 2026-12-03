@@ -1,8 +1,16 @@
 /** @fileoverview Compile fixed source graph queries for votes and member positions. */
 
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import { z } from 'zod';
-import { billNumberPattern, type MemberId, parseVoteKey, type VoteKey } from './identifiers.js';
+import {
+  billNumberPattern,
+  cameraBillNumberPattern,
+  cameraDeputyPrefix,
+  cameraLegislatureUri,
+  isoDate,
+  type MemberId,
+  parseVoteKey,
+  type VoteKey,
+} from './identifiers.js';
 import { bundledReference, referencePrefixes } from './reference-data.js';
 import { type Chamber, type SelectResult, select } from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
@@ -96,27 +104,31 @@ export function invalidVoteData(chamber: Chamber) {
   });
 }
 
-export function isoDate(value: string) {
-  return value.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3');
-}
-
-const labelLead = {
-  camera: '^( *DDL +| *A[.]?C[.]? *)',
-  senato: '^ *Disegno di legge n[.]? *',
-} as const;
-// Require an explicit leading bill and a punctuation boundary before the vote title.
+// Require the bill in a recognized description form and a boundary after its number.
 const labelTail = '( *[.]([ ]+|$)| +[-–] +| *$)';
 const referenceBoundary = '[ ,;:/()–-]';
 const anotherBill = '(DDL +|A[.]?C[.]? *|S[.] *|Disegno di legge n[.]? *)[1-9][0-9]*';
 
-function labelBillPattern(chamber: Chamber, billNumber: string) {
-  return `${labelLead[chamber]}(${billNumber})${labelTail}`;
+function cameraLabelPatterns(billNumber: string) {
+  const number = `(${billNumber})`;
+  return [
+    `^ *DDL +${number}${labelTail}`,
+    `^ *A[.]?C[.]? *${number}${labelTail}`,
+    `^ *Votazione +fiducia +A[.]?C[.]? *${number}${labelTail}`,
+    `^ *Votazione +fiducia +D[D]?L +${number}${labelTail}`,
+    `^ *DDL +n[.]? *${number} +Votazione +questione +di +fiducia([ .:;,–-]|$)`,
+    `^ *ODG +9/${number}/[0-9]+([ .:;,–-]|$)`,
+  ];
+}
+
+function senateLabelPattern(billNumber: string) {
+  return `^ *Disegno di legge n[.]? *(${billNumber})${labelTail}`;
 }
 
 function senateBillFilter(phases: readonly BillPhase[], term: number) {
   const keys = phases.map(({ key }) => rdfLiteral(key.split(':')[1] ?? ''));
   const numbers = phases.filter(({ chamber }) => chamber === 'senato').map(({ number }) => number);
-  const title = labelBillPattern('senato', numbers.join('|'));
+  const title = senateLabelPattern(numbers.join('|'));
   const fallback = numbers.length
     ? ` || (!BOUND(?phase) && REGEX(STR(?billLabel), ${rdfLiteral(title)}, "i") && !REGEX(STR(?billLabel), ${rdfLiteral(`${title}(.*${referenceBoundary})?${anotherBill}`)}, "i"))`
     : '';
@@ -126,20 +138,30 @@ function senateBillFilter(phases: readonly BillPhase[], term: number) {
     FILTER((STR(?phase) IN (${keys.join(', ')}) && !BOUND(?otherPhase))${fallback})`;
 }
 
+const labelBill = {
+  camera: cameraLabelPatterns(cameraBillNumberPattern).map((pattern) => new RegExp(pattern, 'iu')),
+  senato: [new RegExp(senateLabelPattern(billNumberPattern), 'iu')],
+};
+const cameraOtherBill = `(${anotherBill}|DDL +n[.]? *[0-9]+|ODG +9/[0-9]+/)`;
+const laterBill = {
+  camera: new RegExp(`(^|${referenceBoundary})${cameraOtherBill}`, 'iu'),
+  senato: new RegExp(`(^|${referenceBoundary})${anotherBill}`, 'iu'),
+};
+
 export function billFromLabel(
   chamber: Chamber,
   term: number,
   label: string | undefined,
 ): string | undefined {
   if (!label) return;
-  const match = new RegExp(labelBillPattern(chamber, billNumberPattern), 'iu').exec(label);
-  if (
-    !match ||
-    new RegExp(`(^|${referenceBoundary})${anotherBill}`, 'iu').test(label.slice(match[0].length))
-  )
-    return;
-  const number = match?.[chamber === 'camera' ? 2 : 1];
-  return number ? `${term}:${chamber === 'camera' ? 'C' : 'S'}.${number}` : undefined;
+  for (const pattern of labelBill[chamber]) {
+    const match = pattern.exec(label);
+    if (!match) continue;
+    const number = match[1];
+    if (!number || laterBill[chamber].test(label.slice(match[0].length))) return;
+    return chamber === 'camera' ? `${term}:C.${number.toLowerCase()}` : `${term}:S.${number}`;
+  }
+  return undefined;
 }
 
 const billLink = {
@@ -156,17 +178,22 @@ function filterBill(chamber: Chamber, phases: readonly BillPhase[], term: number
   if (!phases.length) return 'FILTER(false)';
   if (chamber === 'senato') return senateBillFilter(phases, term);
   const sameChamber = phases.filter((phase) => phase.chamber === chamber);
-  const labelChecks = sameChamber.map(
-    ({ number }) => `REGEX(STR(?billLabel), ${rdfLiteral(labelBillPattern(chamber, number))}, "i")`,
-  );
+  const numbers = sameChamber.map(({ number }) => number);
   const choices = phases.flatMap((phase) =>
     phase.chamber === 'camera' && phase.uri ? [`?linked = <${phase.uri}>`] : [],
   );
-  if (!choices.length && !labelChecks.length) return 'FILTER(false)';
-  const ambiguousLabel = `(.*${referenceBoundary})?${anotherBill}`;
+  if (!choices.length && !numbers.length) return 'FILTER(false)';
+  const ambiguousLabel = `(.*${referenceBoundary})?${cameraOtherBill}`;
+  const ambiguous = cameraLabelPatterns(cameraBillNumberPattern)
+    .map((pattern) => `${pattern}${ambiguousLabel}`)
+    .join('|');
+  const match = cameraLabelPatterns(numbers.join('|')).join('|');
+  const fallback = numbers.length
+    ? ` || (!BOUND(?linked) && REGEX(STR(?billLabel), ${rdfLiteral(match)}, "i") && !REGEX(STR(?billLabel), ${rdfLiteral(ambiguous)}, "i"))`
+    : '';
   return `OPTIONAL { ${billLink.camera} } OPTIONAL { ?v dc:description ?billLabel }
     OPTIONAL { ?v ocd:rif_attoCamera ?anotherLink . FILTER(?anotherLink != ?linked) }
-    FILTER(${choices.length ? `(BOUND(?linked) && !BOUND(?anotherLink) && (${choices.join(' || ')}))` : 'false'}${labelChecks.length ? ` || (!BOUND(?linked) && (${labelChecks.join(' || ')}) && !REGEX(STR(?billLabel), ${rdfLiteral(`${labelBillPattern(chamber, billNumberPattern)}${ambiguousLabel}`)}, "i"))` : ''})`;
+    FILTER(${choices.length ? `(BOUND(?linked) && !BOUND(?anotherLink) && (${choices.join(' || ')}))` : 'false'}${fallback})`;
 }
 
 /** Generate vote/member joins shared by root paging, counts and rosters. */
@@ -179,7 +206,7 @@ export function memberPattern(chamber: Chamber, senator?: MemberId) {
 function selectedMemberPattern(chamber: Chamber, member: MemberId, term: number) {
   return chamber === 'senato'
     ? memberPattern(chamber, member)
-    : `${memberPattern(chamber)} FILTER(?member = <http://dati.camera.it/ocd/deputato.rdf/d${member.id}_${term}>)`;
+    : `${memberPattern(chamber)} FILTER(?member = <${cameraDeputyPrefix(member)}${term}>)`;
 }
 
 // Camera publishes YYYYMMDD. Virtuoso can miscompare STR() dates with string literals.
@@ -192,7 +219,7 @@ function votePattern(chamber: Chamber, filters: VoteFilters, member?: MemberId) 
   const { term, date_from, date_to, outcome, kinds, phases } = filters;
   const patterns = [
     chamber === 'camera'
-      ? `?v a ocd:votazione; ocd:rif_leg <http://dati.camera.it/ocd/legislatura.rdf/repubblica_${term}> . OPTIONAL { ?v dc:date ?rawDate }`
+      ? `?v a ocd:votazione; ocd:rif_leg <${cameraLegislatureUri(term)}> . OPTIONAL { ?v dc:date ?rawDate }`
       : `?v a osr:Votazione; osr:legislatura ${term} . OPTIONAL { ?v osr:seduta ?sitting . ?sitting osr:dataSeduta ?rawDate }`,
   ];
   if (date_from) patterns.push(`FILTER(${dateValue} >= ${date(date_from)})`);
@@ -260,12 +287,8 @@ export async function voteRoots(
   return rows.map((row) => {
     if (!row.v?.value || row.orderDate?.value === undefined) throw invalidVoteData(chamber);
     const vote = parseVoteKey(row.v.value);
-    const date = isoDate(row.orderDate.value);
-    if (
-      vote.chamber !== chamber ||
-      vote.legislature !== filters.term ||
-      (date && !z.iso.date().safeParse(date).success)
-    )
+    const date = row.orderDate.value ? isoDate(row.orderDate.value) : '';
+    if (vote.chamber !== chamber || vote.legislature !== filters.term || date === undefined)
       throw invalidVoteData(chamber);
     return { key: vote.key, date };
   });

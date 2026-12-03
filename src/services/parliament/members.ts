@@ -3,7 +3,7 @@
 import { Buffer } from 'node:buffer';
 import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
-import { readChambers } from './federation.js';
+import { partialCoverageSchema, readChambers } from './federation.js';
 import {
   type Legislature,
   legislatureSchema,
@@ -39,9 +39,6 @@ import { currentLegislature } from './reference.js';
 import { legislatures } from './reference-data.js';
 import { type Chamber, chamberSchema, sourceSchema, sourcesFor } from './sparql-client.js';
 import { rdfLiteral, searchTerms } from './sparql-literal.js';
-
-export { type MemberIds, resolveMemberIds } from './member-crosswalk.js';
-export { getMemberProfile } from './member-profile.js';
 
 const toolName = 'itparl_search_members';
 const allChambers = ['camera', 'senato'] as const;
@@ -88,25 +85,18 @@ export const memberSearchOutputSchema = z.strictObject({
 
 type SearchInput = z.infer<typeof memberSearchInputSchema>;
 type Summary = z.infer<typeof memberSummarySchema>;
-const sortSchema = z.tuple([z.string(), z.string(), z.string().regex(/^(?:camera|senato):\d+$/u)]);
-const coverageSchema = z.strictObject({
-  code: z.literal('partial_source_coverage'),
-  chamber: chamberSchema,
-  reason: z.enum([
-    'upstream_rate_limited',
-    'upstream_unavailable',
-    'upstream_timeout',
-    'upstream_invalid_response',
-    'upstream_response_too_large',
-  ]),
-});
+const sortSchema = z.tuple([
+  z.string(),
+  z.string(),
+  z.string().regex(/^(?:camera:(?:pr)?|senato:)\d+$/u),
+]);
 const cursorSchema = z.strictObject({
   term: legislatureSchema.optional(),
   currentTerm: z.int().positive().optional(),
   today: z.iso.date(),
   camera: sortSchema.optional(),
   senato: sortSchema.optional(),
-  coverage: coverageSchema.optional(),
+  coverage: partialCoverageSchema.optional(),
 });
 type Sort = z.infer<typeof sortSchema>;
 type State = z.infer<typeof cursorSchema>;
@@ -142,7 +132,7 @@ function invalidResponse(chamber: Chamber) {
 
 function upstreamFailure(error: unknown) {
   if (!(error instanceof McpError)) return;
-  return coverageSchema.safeParse({
+  return partialCoverageSchema.safeParse({
     code: 'partial_source_coverage',
     chamber: error.data?.chamber,
     reason: error.data?.reason,
@@ -418,7 +408,7 @@ async function scan(
   }
   const coverage =
     state.coverage ??
-    coverageSchema.safeParse(
+    partialCoverageSchema.safeParse(
       initial.notices[0] && {
         code: initial.notices[0].code,
         ...('chamber' in initial.notices[0] && {

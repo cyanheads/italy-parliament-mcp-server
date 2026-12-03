@@ -23,7 +23,9 @@ export const searchBillsInput = z
     nature: z
       .enum(['ordinaria', 'conversione_di_decreto_legge', 'bilancio', 'costituzionale'])
       .optional()
-      .describe('Category of legislative act.'),
+      .describe(
+        'Category of legislative act. Camera only publishes ordinary and constitutional categories, starting with legislature 16.',
+      ),
     status: optionalText('Exact published status of the latest phase.'),
     date_from: dateFilter('Earliest first-phase presentation date, inclusive.'),
     date_to: dateFilter('Latest first-phase presentation date, inclusive.'),
@@ -68,15 +70,19 @@ export const searchBillsOutput = z.strictObject({
           ...published,
           legislature: legislatureSchema.describe('Published legislature.'),
           short_title: optionalText('Published short title.'),
-          iter_id: z.string().describe('Senate iter URI or the historical Camera act URI.'),
-          phase_keys: z.array(record.shape.key).describe('Canonical keys in iter order.'),
+          iter_id: z
+            .string()
+            .describe('Senate iter URI or the Camera act URI for a Camera-only result.'),
+          phase_keys: z
+            .array(record.shape.key)
+            .describe('Canonical keys in order within the covered source data.'),
           records: z
             .array(record.describe('Published phase record.'))
             .describe('Source records in iter order.'),
         })
-        .describe('One legislative iter.'),
+        .describe('One legislative iter or one Camera act on a Camera-only page.'),
     )
-    .describe('Matching legislative iters.'),
+    .describe('Matching legislative records.'),
   legislature_applied: legislatureSchema.describe('Applied legislature.'),
   next_cursor: z.string().nullable().describe('Continuation cursor, or null on the final page.'),
   limit_applied: z.int().positive().describe('Effective page size.'),
@@ -99,7 +105,7 @@ export const getBillInput = z.strictObject({
   ...pageInputShape,
 });
 
-export const billPhaseSchema = record.extend({
+const billPhaseSchema = record.extend({
   ...published,
   chamber: chamberSchema,
   number: z.string().describe('Published phase number, including suffixes.'),
@@ -187,7 +193,7 @@ const foundBill = z.strictObject({
     .describe('Phases in official iter order.'),
   key_votes: z
     .array(voteRowSchema)
-    .describe('Published final and confidence votes for all phases.'),
+    .describe('Published final and confidence votes in the covered phases and sources.'),
   next_cursor: billVoteCursor,
   all_votes: z
     .strictObject({

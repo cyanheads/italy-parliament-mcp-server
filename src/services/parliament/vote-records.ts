@@ -1,7 +1,13 @@
 /** @fileoverview Hydrate selected parliamentary vote records and their published associations. */
 
-import { z } from 'zod';
-import { type MemberId, parseBillKey, parseMemberId, type VoteKey } from './identifiers.js';
+import { cameraText } from './camera-text.js';
+import {
+  isoDate,
+  type MemberId,
+  parseBillKey,
+  parseMemberId,
+  type VoteKey,
+} from './identifiers.js';
 import type { Notice } from './pagination.js';
 import type { Chamber } from './sparql-client.js';
 import {
@@ -9,7 +15,6 @@ import {
   billFromLabel,
   billLinkPattern,
   invalidVoteData,
-  isoDate,
   kindFlags,
   kindLabelPattern,
   positionFromRow,
@@ -81,7 +86,7 @@ function normalizeVote(
   const sittingUrl = values.get(camera ? `${ocd}rif_seduta` : `${osr}seduta`);
   const sittingMetadata = metadata.find((entry) => entry.value?.value === sittingUrl);
   const rawDate = camera ? values.get(`${dc}date`) : sittingMetadata?.sittingDate?.value;
-  const date = rawDate === undefined ? undefined : z.iso.date().safeParse(isoDate(rawDate)).data;
+  const date = isoDate(rawDate);
   if (rawDate && !date) throw invalidVoteData(chamber);
   const sittingNumber = sittingMetadata?.sittingNumber?.value;
   const sitting = sittingUrl
@@ -129,10 +134,9 @@ function normalizeVote(
     }
   }
   const linked = [...matchingLinks][0];
-  const parsed =
-    matchingLinks.size === 0
-      ? billFromLabel(chamber, legislature, camera ? description : label)
-      : undefined;
+  const parsed = (camera ? links.length === 0 : matchingLinks.size === 0)
+    ? billFromLabel(chamber, legislature, camera ? description : label)
+    : undefined;
   const bill =
     matchingLinks.size === 1 && linked
       ? { key: linked, basis: camera ? ('linked' as const) : ('agenda_item' as const) }
@@ -154,8 +158,10 @@ function normalizeVote(
       kind_basis: camera ? 'flags' : 'label',
       ...(date === undefined ? {} : { date }),
       ...(sitting === undefined ? {} : { sitting }),
-      ...(label === undefined ? {} : { label }),
-      ...(description === undefined ? {} : { description }),
+      ...(label === undefined ? {} : { label: camera ? cameraText(label) : label }),
+      ...(description === undefined
+        ? {}
+        : { description: camera ? cameraText(description) : description }),
       ...(outcome === undefined ? {} : { outcome }),
       ...(bill === undefined ? {} : { bill }),
       ...memberPosition,
@@ -244,16 +250,10 @@ async function details(chamber: Chamber, votes: readonly VoteKey[], signal: Abor
 }
 
 function byVote(chamber: Chamber, requested: ReadonlySet<string>, rows: Binding[]) {
-  const grouped = new Map<string, Binding[]>();
-  for (const row of rows) {
-    const identity = row.v;
-    if (identity?.type !== 'uri' || !requested.has(identity.value)) throw invalidVoteData(chamber);
-    const uri = identity.value;
-    const current = grouped.get(uri) ?? [];
-    current.push(row);
-    grouped.set(uri, current);
-  }
-  return grouped;
+  return Map.groupBy(rows, ({ v }) => {
+    if (v?.type !== 'uri' || !requested.has(v.value)) throw invalidVoteData(chamber);
+    return v.value;
+  });
 }
 
 /** Hydrate emitted votes in small batches to stay within the Senate GET URL budget. */

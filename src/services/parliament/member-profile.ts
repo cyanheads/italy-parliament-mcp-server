@@ -1,11 +1,15 @@
 /** @fileoverview Hydrate published member biographies and independent membership timelines. */
 
 import { z } from 'zod';
+import { cameraText } from './camera-text.js';
 import {
+  cameraLegislatureBase,
+  cameraLegislatureUri,
+  isoDate,
   type Legislature,
   legislatureSchema,
   type MemberId,
-  parseMemberId,
+  organizationName,
 } from './identifiers.js';
 import {
   cameraDeputy,
@@ -13,17 +17,17 @@ import {
   type MemberIds,
   memberRows,
   memberValues,
+  resolveMemberIds,
   senateMandate,
   senateMembers,
 } from './member-crosswalk.js';
-import type { Chamber, SelectResult } from './sparql-client.js';
+import { type Chamber, isSenateUnavailable, type SelectResult } from './sparql-client.js';
 
 type Row = SelectResult['rows'][number];
 const url = z
   .string()
   .refine((value) => /^https?:$/u.test(URL.parse(value)?.protocol ?? ''))
   .describe('Published HTTP or HTTPS URL.');
-const cameraTermBase = `${cameraGraph}legislatura.rdf/`;
 const dates = {
   start_on: z.iso.date().optional().describe('Published start date.'),
   end_on: z.iso.date().optional().describe('Published end date.'),
@@ -90,20 +94,12 @@ export function memberNamePattern(chamber: Chamber): string {
   return `?person foaf:firstName ?given; ${surname[chamber]} ?surname .`;
 }
 export function termSelector(chamber: Chamber, term: Legislature): string {
-  if (chamber === 'senato') {
-    return String(term === 'consulta_nazionale' ? -2 : term === 'costituente' ? -1 : term);
-  }
-  const slug =
-    typeof term === 'number'
-      ? `repubblica_${String(term).padStart(2, '0')}`
-      : term.startsWith('k')
-        ? `regno_${term.slice(1).padStart(2, '0')}`
-        : term;
-  return `<${cameraTermBase}${slug}>`;
+  if (chamber === 'camera') return `<${cameraLegislatureUri(term)}>`;
+  return String(term === 'consulta_nazionale' ? -2 : term === 'costituente' ? -1 : term);
 }
 function parseTerm(value: string | undefined): Legislature | undefined {
   if (!value) return;
-  const slug = value.replace(cameraTermBase, '');
+  const slug = value.replace(cameraLegislatureBase, '');
   const kingdom = /^regno_0*(\d+)$/u.exec(slug);
   const republic = /^(?:repubblica_)?(\d+)$/u.exec(slug);
   return legislatureSchema.safeParse(
@@ -118,14 +114,9 @@ function parseTerm(value: string | undefined): Legislature | undefined {
             : slug,
   ).data;
 }
-function date(value: string | undefined): string | undefined {
-  return value
-    ? z.iso.date().safeParse(value.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3')).data
-    : undefined;
-}
 function interval(row: Row) {
-  const start_on = date(row.start?.value);
-  const end_on = date(row.end?.value);
+  const start_on = isoDate(row.start?.value);
+  const end_on = isoDate(row.end?.value);
   return { ...(start_on && { start_on }), ...(end_on && { end_on }) };
 }
 function pages(rows: Row[]): string[] {
@@ -235,7 +226,7 @@ function memberships(chamber: Chamber, rows: Row[], mandates: Mandate[]): Member
         chamber,
         legislature,
         key: `${chamber}:${org.slice(org.lastIndexOf('/') + 1)}`,
-        name: chamber === 'camera' ? name.replace(/ \(\d{2}\.\d{2}\.\d{4}$/u, '') : name,
+        name: organizationName(chamber, name),
         ...(role && { role }),
         ...interval(row),
       }));
@@ -330,9 +321,13 @@ export async function memberProfiles(
       }),
     );
     const photo_url = url.safeParse(identity.photo?.value).data;
-    const birth_date = date(identity.born?.value);
+    const birth_date = isoDate(identity.born?.value);
     const birth_place = identity.place?.value;
-    const description = identity.description?.value;
+    const publishedDescription = identity.description?.value;
+    const description =
+      chamber === 'camera' && publishedDescription
+        ? cameraText(publishedDescription)
+        : publishedDescription;
     const split =
       description &&
       /^(?<education>(?:Diplom[ai]|Laurea)\b[^;]+);\s*(?<profession>[^;]+)$/iu.exec(description)
@@ -380,8 +375,7 @@ export async function memberProfiles(
   return profiles;
 }
 
-/** Combine verified Camera and Senate profiles while retaining source-specific timelines. */
-export async function getMemberProfile(
+async function combineMemberProfiles(
   ids: MemberIds,
   signal: AbortSignal,
 ): Promise<MemberProfile | null> {
@@ -399,10 +393,33 @@ export async function getMemberProfile(
   return {
     ...combined,
     member_id: camera.member_id,
-    alternate_member_id: parseMemberId(senato.member_id).key,
+    alternate_member_id: senato.member_id,
     official_pages: [...new Set([...camera.official_pages, ...senato.official_pages])],
     mandates: [...camera.mandates, ...senato.mandates],
     group_adhesions: [...camera.group_adhesions, ...senato.group_adhesions],
     committee_memberships: [...camera.committee_memberships, ...senato.committee_memberships],
   };
+}
+
+/** Retain the requested Camera profile if the optional Senate lookup is unavailable. */
+export async function getMemberProfile(requested: MemberId, signal: AbortSignal) {
+  try {
+    const ids = await resolveMemberIds(requested, signal);
+    return { ids, profile: await combineMemberProfiles(ids, signal) };
+  } catch (error) {
+    if (requested.chamber !== 'camera' || !isSenateUnavailable(error, signal)) throw error;
+    const ids: MemberIds = {
+      requested,
+      camera: requested,
+      notices: [
+        {
+          code: 'incomplete_member_crosswalk',
+          message:
+            'The Senate source could not verify alternate identities and cross-chamber history (upstream_unavailable). The result shows the Camera record.',
+          reference_topic: 'identifiers',
+        },
+      ],
+    };
+    return { ids, profile: await combineMemberProfiles(ids, signal) };
+  }
 }

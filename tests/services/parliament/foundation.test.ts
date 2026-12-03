@@ -306,6 +306,55 @@ describe('shared keysets and identifiers', () => {
     );
   });
 
+  it('keeps the textual width and namespace of existing member and vote identifiers', () => {
+    expect(parseMemberId('camera:0004').uri).toBe('http://dati.camera.it/ocd/persona.rdf/p0004');
+    expect(parseMemberId('http://dati.camera.it/ocd/deputato.rdf/d0004_k30').key).toBe(
+      'camera:0004',
+    );
+    expect(parseVoteKey('camera:vs19_007_001').id).toBe('vs19_007_001');
+    expect(parseBillKey('19:DDL S. 2053')).toMatchObject({ key: '19:S.2053' });
+    expect(() => parseMemberId('0004')).toThrow(/Invalid parliamentary identifier/u);
+    expect(() => parseVoteKey('senato:vs19_007_001')).toThrow(/Invalid parliamentary identifier/u);
+    expect(() => parseVoteKey('https://dati.camera.it/ocd/votazione.rdf/VS19_007_001')).toThrow();
+    expect(() => parseVoteKey('SENATO:19-469-6.html')).toThrow();
+  });
+
+  it('round-trips historical Camera identities without treating pr and p as aliases', () => {
+    for (const selector of [
+      'camera:pr4189',
+      'https://dati.camera.it/ocd/persona.rdf/pr4189',
+      'http://dati.camera.it/ocd/deputato.rdf/dr4189_13',
+    ]) {
+      expect(parseMemberId(selector)).toEqual({
+        chamber: 'camera',
+        id: 'pr4189',
+        key: 'camera:pr4189',
+        uri: 'http://dati.camera.it/ocd/persona.rdf/pr4189',
+      });
+    }
+    expect(parseMemberId('camera:4189').uri).toBe('http://dati.camera.it/ocd/persona.rdf/p4189');
+    expect(parseMemberId('http://dati.camera.it/ocd/deputato.rdf/dr1000168_08').key).toBe(
+      'camera:pr1000168',
+    );
+    expect(() => parseMemberId('http://dati.camera.it/ocd/deputato.rdf/d4189_08')).toThrow();
+    expect(() => parseMemberId('senato:pr4189')).toThrow();
+    expect(() => parseMemberId('http://dati.camera.it/ocd/persona.rdf/PR4189')).toThrow();
+  });
+
+  it('accepts printed bill aliases and case-insensitive textual vote and member keys', () => {
+    for (const alias of ['A.C. 3189', 'A.C.3189', 'AC3189', 'C 3189']) {
+      expect(parseBillKey(alias)).toEqual({ chamber: 'camera', number: '3189' });
+    }
+    expect(parseBillKey('19:A.C. 3189')).toMatchObject({ key: '19:C.3189' });
+    for (const alias of ['A.S. 2053', 'AS 2053']) {
+      expect(parseBillKey(alias)).toEqual({ chamber: 'senato', number: '2053' });
+    }
+    for (const alias of ['vs19_753_001', 'camera:VS19_753_001', 'Camera:vs19_753_001']) {
+      expect(parseVoteKey(alias).key).toBe('camera:vs19_753_001');
+    }
+    expect(parseMemberId('CAMERA:308932').key).toBe('camera:308932');
+  });
+
   it('normalizes published identifiers without inventing a Senate phase URI', () => {
     expect(parseMemberId('https://dati.senato.it/senatore/32600.html')).toEqual({
       chamber: 'senato',

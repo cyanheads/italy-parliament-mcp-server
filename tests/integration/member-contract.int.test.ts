@@ -65,10 +65,16 @@ it('returns Camera matches when the optional Senate crosswalk is unavailable', a
     next_cursor: null,
   });
   expect(output.items).not.toHaveProperty('0.alternate_member_id');
-  const strict = await runToolContract(getMemberTool, { member_id: 'camera:339988' });
-  expect(strict.structuredContent).toMatchObject({
-    error: { data: { reason: 'upstream_unavailable' } },
+  const profile = expectParity(
+    await runToolContract(getMemberTool, { member_id: 'camera:339988' }),
+  );
+  expect(profile).toMatchObject({
+    found: true,
+    member_id: 'camera:339988',
+    notices: [expect.objectContaining({ code: 'incomplete_member_crosswalk' })],
+    sources: [expect.objectContaining({ chamber: 'camera' })],
   });
+  expect(profile).not.toHaveProperty('alternate_member_id');
 });
 
 it('hydrates every senator on a maximum page and resumes before the first unseen identity', async () => {

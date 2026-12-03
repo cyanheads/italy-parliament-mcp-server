@@ -168,6 +168,52 @@ it('keeps bill index lookups separate from completed debate coverage across page
   ).toEqual([]);
 });
 
+it('keeps a Camera discussion continuation when the Senate bill index is unavailable', async () => {
+  const act = `${camera}attocamera.rdf/ac19_3202`;
+  const roots = [753, 752].map((id) => `${camera}discussione.rdf/d19_${id}_01`);
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') return new Response(null, { status: 403 });
+    if (query.includes('SELECT DISTINCT ?root ?title')) {
+      return [{ root: uri(act), title: literal('Conversione in legge') }];
+    }
+    if (query.includes('SELECT DISTINCT ?root ?term')) {
+      expect(query).toContain(`<${act}>`);
+      return (query.includes(`STR(?root) < "${roots[0]}"`) ? roots.slice(1) : roots).map(
+        (root) => ({
+          root: uri(root),
+          sitting: uri(`${camera}seduta.rdf/s19_753`),
+          day: literal('20261126'),
+          term: uri(`${camera}legislatura.rdf/repubblica_19`),
+        }),
+      );
+    }
+    if (query.includes('SELECT DISTINCT ?root ?kind'))
+      return roots
+        .filter((root) => query.includes(root))
+        .map((root) => ({
+          root: uri(root),
+          kind: literal('title'),
+          value: literal('Discussione sul disegno di legge'),
+        }));
+    return [];
+  });
+  const input = { chamber: 'camera' as const, bill_key: '19:C.3202', limit: 1 };
+  const first = expectParity(await runToolContract(searchDebatesTool, input));
+  expect(first).toMatchObject({
+    items: [{ key: 'camera:d19_753_01' }],
+    sources: [{ chamber: 'camera' }],
+    notices: expect.arrayContaining([
+      expect.objectContaining({ code: 'partial_source_coverage', chamber: 'senato' }),
+    ]),
+  });
+  const before = requests.filter(({ chamber }) => chamber === 'senato').length;
+  const second = expectParity(
+    await runToolContract(searchDebatesTool, { ...input, cursor: continuation(first) }),
+  );
+  expect(second).toMatchObject({ items: [{ key: 'camera:d19_752_01' }], next_cursor: null });
+  expect(requests.filter(({ chamber }) => chamber === 'senato')).toHaveLength(before);
+});
+
 it('retains every speaker in matching Camera discussions across nested pages', async () => {
   const rootId = `${camera}discussione.rdf/d19_753_02`;
   const olderId = `${camera}discussione.rdf/d19_753_01`;

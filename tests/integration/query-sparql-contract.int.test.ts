@@ -44,6 +44,51 @@ describe('itparl_query_sparql', () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
+  it.each([
+    ['existing SAMPLE', 'SELECT (SAMPLE(?x) AS ?v) WHERE { VALUES ?x { 1 } }'],
+    [
+      'grouped expression',
+      'SELECT (COUNT(*) AS ?n) WHERE { VALUES ?x { "a" } } GROUP BY (SUBSTR(?x,1,1))',
+    ],
+    [
+      'strings and alternatives',
+      'SELECT (IF(STRLEN(?x)>0,CONCAT(?x,"b"),COALESCE(?x,"c")) AS ?v) WHERE { VALUES ?x { "a" } }',
+    ],
+    [
+      'calendar and membership',
+      'SELECT ?x WHERE { ?s dc:date ?x FILTER(YEAR(?x) = 2020 && MONTH(?x) NOT IN (3,4)) }',
+    ],
+    [
+      'nested patterns',
+      'SELECT ?x WHERE { ?x rdfs:label ?label FILTER EXISTS { ?x a ?type FILTER NOT EXISTS { ?type rdfs:label ?name } } MINUS { ?x dc:title "excluded" } }',
+    ],
+    [
+      'aggregate separator',
+      'SELECT (GROUP_CONCAT(DISTINCT ?x; SEPARATOR=", ") AS ?v) WHERE { VALUES ?x { "a" "b" } }',
+    ],
+  ])('submits Camera %s and preserves output parity', async (_, input) => {
+    fetchFixture.mockResolvedValueOnce(json({ head: { vars: ['v'] }, results: { bindings: [] } }));
+    const result = await runToolContract(querySparqlTool, { chamber: 'camera', query: input });
+    expect(result.isError).not.toBe(true);
+    expect(fetchFixture).toHaveBeenCalledOnce();
+    expect(result.structuredContent).toMatchObject({ rows: [], row_count: 0 });
+    expectTextParity(result);
+  });
+
+  it.each([
+    ['MINUS', 'SELECT ?s WHERE { ?s ?p ?o MINUS { ?s dc:title ?t } }'],
+    ['NOT EXISTS', 'SELECT ?s WHERE { ?s ?p ?o FILTER NOT EXISTS { ?s dc:title ?t } }'],
+    ['COALESCE', 'SELECT (COALESCE(1,2) AS ?v) WHERE {}'],
+    ['GROUP_CONCAT', 'SELECT (GROUP_CONCAT(?x) AS ?v) WHERE { ?s ?p ?x }'],
+  ])('names the unsupported Senate construct %s', async (name, input) => {
+    const result = await runToolContract(querySparqlTool, { chamber: 'senato', query: input });
+    expect(result.structuredContent).toMatchObject({
+      error: { message: expect.stringContaining(name), data: { reason: 'unsupported_query' } },
+    });
+    expect(textSurface(result)).toContain(name);
+    expect(fetchFixture).not.toHaveBeenCalled();
+  });
+
   it('preserves Senate RDF bindings, sparse rows, and the canonical submitted query', async () => {
     const datatype = 'http://www.w3.org/2001/XMLSchema#string';
     const url = 'https://dati.senato.it/ddl/59945.html#iter';
@@ -106,7 +151,7 @@ describe('itparl_query_sparql', () => {
         },
       ],
     });
-    expect(expectTextParity(result)).toContain(`[${url}](<${url}>)`);
+    expect(expectTextParity(result)).toContain(`[document 2 · dati.senato.it](<${url}>)`);
   });
 
   it('posts ASK to Camera, preserves false, and bypasses the application cache', async () => {

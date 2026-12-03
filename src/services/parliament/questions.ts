@@ -2,10 +2,16 @@
 
 import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
-import { cameraLegislature } from './bill-query.js';
-import { readChambers } from './federation.js';
-import { type Legislature, type MemberId, parseMemberId } from './identifiers.js';
-import type { MemberIds } from './members.js';
+import { cameraText } from './camera-text.js';
+import { partialCoverageSchema, readChambers } from './federation.js';
+import {
+  cameraDeputyPrefix,
+  cameraLegislatureUri,
+  type Legislature,
+  type MemberId,
+  parseMemberId,
+} from './identifiers.js';
+import type { MemberIds } from './member-crosswalk.js';
 import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from './pagination.js';
 import type { questionInput, questionRow } from './question-schema.js';
 import { legislatures } from './reference-data.js';
@@ -25,20 +31,7 @@ const dataset = (chamber: Chamber) =>
 const afterKey = z.strictObject({ date: z.string(), id: z.string() });
 const pageState = z.strictObject({
   active: z.array(chamberSchema).min(1).max(2),
-  missing: z
-    .array(
-      z.strictObject({
-        chamber: chamberSchema,
-        reason: z.enum([
-          'upstream_timeout',
-          'upstream_rate_limited',
-          'upstream_unavailable',
-          'upstream_invalid_response',
-          'upstream_response_too_large',
-        ]),
-      }),
-    )
-    .max(1),
+  missing: z.array(partialCoverageSchema.omit({ code: true })).max(1),
   camera: afterKey.optional(),
   senato: afterKey.optional(),
 });
@@ -67,15 +60,17 @@ function publishedDate(value: string) {
     ?.slice(1, 4)
     .join('-');
 }
+const firstQuestionTerm = { camera: 7, senato: 13 };
+const chamberName = { camera: 'Camera', senato: 'Senate' };
+
 function eligible(chamber: Chamber, term?: Legislature) {
-  return (
-    term === undefined || (typeof term === 'number' && term >= (chamber === 'camera' ? 7 : 13))
-  );
+  return term === undefined || (typeof term === 'number' && term >= firstQuestionTerm[chamber]);
 }
+
 function signatoryFilter(chamber: Chamber, id: MemberId) {
   if (chamber === 'senato')
     return `?act osr:iniziativa ?signature . ?signature osr:senatore <${id.uri}> .`;
-  return `?act (ocd:primo_firmatario|ocd:altro_firmatario) ?deputy . FILTER(STRSTARTS(STR(?deputy),${rdfLiteral(`http://dati.camera.it/ocd/deputato.rdf/d${id.id}_`)}))`;
+  return `?act (ocd:primo_firmatario|ocd:altro_firmatario) ?deputy . FILTER(?deputy = <${id.uri}> || STRSTARTS(STR(?deputy),${rdfLiteral(cameraDeputyPrefix(id))}))`;
 }
 function criteria(
   chamber: Chamber,
@@ -91,7 +86,7 @@ function criteria(
   if (input.legislature !== undefined)
     clauses.push(
       cam
-        ? `FILTER(?term=<${cameraLegislature(input.legislature)}>)`
+        ? `FILTER(?term=<${cameraLegislatureUri(input.legislature)}>)`
         : `FILTER(?term=${input.legislature})`,
     );
   if (input.type) clauses.push(`FILTER(STR(?kind)=${rdfLiteral(input.type)})`);
@@ -225,7 +220,7 @@ async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSig
         const value = field.value?.value;
         const title = field.title?.value ?? (predicate?.endsWith('#label') ? value : undefined);
         const done = field.done?.value;
-        if (title) item.title = title.trim();
+        if (title) item.title = chamber === 'camera' ? cameraText(title) : title.trim();
         if (done === '0' || done === '1') item.concluded = done === '1';
         if (value && predicate?.endsWith('/esito')) item.outcome = value;
         for (const url of [
@@ -250,13 +245,18 @@ async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSig
         first?.name?.value ??
         (first?.first && first.last ? `${first.first.value} ${first.last.value}` : cameraCreator);
       if (first && name) {
-        const ident = first.person?.value.match(
-          chamber === 'camera' ? /\/deputato\.rdf\/d(\d+)_/u : /\/senatore\/(\d+)$/u,
-        )?.[1];
+        const ident = first.person?.value
+          .match(
+            chamber === 'camera'
+              ? /\/(?:deputato\.rdf\/d(r?\d+)_|persona\.rdf\/p(r?\d+)$)/u
+              : /\/senatore\/(\d+)$/u,
+          )
+          ?.slice(1)
+          .find(Boolean);
         const printedGroup = cameraCreator?.match(/\((.+)\)\s*$/u)?.[1];
         item.first_signatory = {
           name,
-          ...(ident && { member_id: `${chamber}:${ident}` }),
+          ...(ident && { member_id: `${chamber}:${ident.replace(/^r/u, 'pr')}` }),
           ...(printedGroup && { published_group: printedGroup }),
         };
       }
@@ -315,22 +315,32 @@ export async function searchQuestions(input: Input, signal: AbortSignal) {
     !legislatures.some((l) => l.legislature === input.legislature)
   )
     throw invalid('Unknown legislature.');
-  const onlyCamera = !!input.addressee || input.concluded !== undefined;
-  if (onlyCamera && input.chamber === 'senato')
+  const cameraFilters = [
+    input.addressee && 'addressee',
+    input.concluded !== undefined && 'concluded',
+  ].filter(Boolean);
+  if (cameraFilters.length && input.chamber === 'senato')
     throw invalid('The Senate does not publish addressees or a concluded flag.');
   const member = input.member_id ? parseMemberId(input.member_id) : undefined;
   const chosen: Chamber[] = input.chamber === 'both' ? ['camera', 'senato'] : [input.chamber];
-  const candidates = chosen.filter(
-    (c) =>
-      (!onlyCamera || c === 'camera') &&
-      eligible(c, input.legislature) &&
-      (!member || member.chamber === c),
-  );
-  if (candidates.length !== chosen.length)
+  const exclusions: string[] = [];
+  const candidates = chosen.filter((chamber) => {
+    const reasons: string[] = [];
+    if (!eligible(chamber, input.legislature))
+      reasons.push(
+        `${chamberName[chamber]} oversight acts start with legislature ${firstQuestionTerm[chamber]}.`,
+      );
+    if (cameraFilters.length && chamber === 'senato')
+      reasons.push(`Only Camera supports filtering by ${cameraFilters.join(' and ')}.`);
+    if (member && member.chamber !== chamber)
+      reasons.push(`The supplied member_id is scoped to ${chamberName[member.chamber]}.`);
+    exclusions.push(...reasons);
+    return reasons.length === 0;
+  });
+  if (exclusions.length)
     notices.push({
       code: 'question_coverage',
-      message:
-        'The filters restrict coverage by chamber, member identifier or published legislature.',
+      message: [...new Set(exclusions)].join(' '),
       reference_topic: 'question_types',
     });
   const state = cursor ? decodeCursor(cursor, toolName, filters, pageState) : undefined;

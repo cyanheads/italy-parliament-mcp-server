@@ -1,6 +1,6 @@
 /** @fileoverview Verify official Senate links to Camera people in both directions. */
 
-import { type MemberId, parseMemberId } from './identifiers.js';
+import { cameraDeputyPrefix, type MemberId, parseMemberId } from './identifiers.js';
 import type { Notice } from './pagination.js';
 import { referencePrefixes } from './reference-data.js';
 import { type Chamber, select } from './sparql-client.js';
@@ -66,9 +66,8 @@ interface Counterpart {
 }
 
 const cameraMandatePrefix = 'http://dati.senato.it/mandato/C_';
-const deputyPrefix = `${cameraGraph}deputato.rdf/d`;
 const cameraTarget =
-  /^https?:\/\/dati\.camera\.it\/ocd\/deputato\.rdf\/d\d+_([1-9]\d*|costituente|k(?:[1-9]|[12]\d|30))$/u;
+  /^https?:\/\/dati\.camera\.it\/ocd\/deputato\.rdf\/dr?\d+_([1-9]\d*|costituente|k(?:[1-9]|[12]\d|30))$/u;
 const senateTerm = /^http:\/\/dati\.senato\.it\/mandato\/C_([^_]+)_\d+_\d+$/u;
 const crosswalkPattern = `?person osr:mandato ?mandate . FILTER(STRSTARTS(STR(?mandate), "${cameraMandatePrefix}")) OPTIONAL { ?mandate owl:sameAs ?target }`;
 
@@ -94,8 +93,8 @@ async function verifySenators(
   ids: readonly MemberId[],
   signal: AbortSignal,
 ): Promise<Map<string, VerifiedLink>> {
-  const links = new Map(
-    ids.map(({ key }) => [key, { people: new Map<string, MemberId>(), notices: [] as Notice[] }]),
+  const links = new Map<string, VerifiedLink>(
+    ids.map(({ key }) => [key, { people: new Map(), notices: [] }]),
   );
   if (!ids.length) return links;
   const rows = (
@@ -140,7 +139,7 @@ async function verifySenators(
     const match = target && targets.get(target);
     if (match && checked.has(match) && cameraTarget.exec(match)?.[1] === term) continue;
     if (only && term && /^(?:\d+|costituente|k\d+)$/u.test(term)) {
-      const alternative = `${deputyPrefix}${only.id}_${term}`;
+      const alternative = `${cameraDeputyPrefix(only)}${term}`;
       const efforts = reconstructed.get(key) ?? [];
       efforts.push({ mandate: target ?? mandate, alternative });
       reconstructed.set(key, efforts);
@@ -202,7 +201,7 @@ export async function senateCounterparts(
   signal: AbortSignal,
 ): Promise<Map<string, Counterpart>> {
   if (!ids.length) return new Map();
-  const targetPattern = `^https?://dati[.]camera[.]it/ocd/deputato[.]rdf/d(${ids.map(({ id }) => id).join('|')})_`;
+  const targetPattern = `^https?://dati[.]camera[.]it/ocd/deputato[.]rdf/d(${ids.map(({ id }) => id.replace(/^pr/u, 'r')).join('|')})_`;
   const candidates = await memberRows(
     'senato',
     `SELECT DISTINCT ?person ?target WHERE {

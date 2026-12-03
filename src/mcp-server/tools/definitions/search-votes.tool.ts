@@ -32,6 +32,14 @@ export const searchVotesTool = tool('itparl_search_votes', {
         'Pass the previous next_cursor with the same search filters or omit cursor to restart.',
       thrownBy: 'service',
     },
+    {
+      reason: 'upstream_rate_limited',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'A chamber SPARQL endpoint rate limited the request.',
+      recovery: 'Wait for the reported retry interval before sending the request again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
   ],
   handler(input, ctx) {
     return searchVotes(input, ctx.signal);

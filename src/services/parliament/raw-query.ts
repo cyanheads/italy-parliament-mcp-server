@@ -54,6 +54,16 @@ const operators = new Set([
   'sameterm',
 ]);
 const aggregates = new Set(['count', 'sum', 'min', 'max', 'avg']);
+const cameraOperators = new Set([
+  'notin',
+  'coalesce',
+  'if',
+  'concat',
+  'substr',
+  'strlen',
+  'year',
+  'month',
+]);
 const sourceRowLimit = 10_000;
 const maxAddedLimit = 1_000;
 const defaultLimit = 100;
@@ -82,6 +92,11 @@ function queryError(
 
 function unsupported(context: Pick<ValidationContext, 'chamber'>, message: string): never {
   queryError(context, 'unsupported_query', message);
+}
+
+function requireCamera(context: ValidationContext, construct: string, alternative: string): void {
+  if (context.chamber !== 'camera')
+    unsupported(context, `${construct} requires chamber camera. ${alternative}`);
 }
 
 /** Accept only reviewed fields and Traqula's generated location marker. */
@@ -146,17 +161,54 @@ function visitExpression(node: Expression, context: ValidationContext): void {
   switch (node.subType) {
     case 'operation':
       fields(context, node, 'type', 'subType', 'operator', 'args');
-      if (!operators.has(node.operator))
-        unsupported(context, 'The query uses an unsupported operator or function.');
+      if (cameraOperators.has(node.operator)) {
+        requireCamera(
+          context,
+          node.operator === 'notin' ? 'NOT IN' : node.operator.toUpperCase(),
+          'Select the underlying values and apply the expression locally.',
+        );
+      } else if (!operators.has(node.operator)) {
+        unsupported(
+          context,
+          `${node.operator.toUpperCase()} is unavailable. Select the underlying values and apply the expression locally.`,
+        );
+      }
       for (const arg of node.args) visitExpression(arg, context);
       return;
+    case 'patternOperation': {
+      fields(context, node, 'type', 'subType', 'operator', 'args');
+      if (node.operator !== 'exists' && node.operator !== 'notexists')
+        unsupported(context, 'Use EXISTS or NOT EXISTS to test a Camera graph pattern.');
+      requireCamera(
+        context,
+        node.operator === 'exists' ? 'EXISTS' : 'NOT EXISTS',
+        'Use OPTIONAL and test whether the matching variable is bound.',
+      );
+      visitPattern(node.args, context);
+      return;
+    }
     case 'aggregate':
-      fields(context, node, 'type', 'subType', 'distinct', 'aggregation', 'expression');
-      if (
-        !aggregates.has(node.aggregation) &&
-        !(context.chamber === 'camera' && node.aggregation === 'sample')
-      ) {
-        unsupported(context, 'The selected chamber does not support this aggregate.');
+      fields(
+        context,
+        node,
+        'type',
+        'subType',
+        'distinct',
+        'aggregation',
+        'expression',
+        ...(node.aggregation === 'group_concat' ? ['separator'] : []),
+      );
+      if (node.aggregation === 'sample' || node.aggregation === 'group_concat') {
+        requireCamera(
+          context,
+          node.aggregation.toUpperCase(),
+          'Select the individual values and aggregate them locally.',
+        );
+      } else if (!aggregates.has(node.aggregation)) {
+        unsupported(
+          context,
+          `${node.aggregation.toUpperCase()} is unavailable. Select the individual values and aggregate them locally.`,
+        );
       }
       for (const arg of node.expression) {
         if (arg.type === 'wildcard') fields(context, arg, 'type');
@@ -164,7 +216,10 @@ function visitExpression(node: Expression, context: ValidationContext): void {
       }
       return;
     default:
-      unsupported(context, 'The query uses an unsupported SPARQL expression.');
+      unsupported(
+        context,
+        'Extension function calls are unavailable. Use a built-in function from query_constraints.',
+      );
   }
 }
 
@@ -206,6 +261,9 @@ function visitPattern(node: Pattern, context: ValidationContext): void {
     case 'group':
     case 'optional':
     case 'union':
+    case 'minus':
+      if (node.subType === 'minus')
+        requireCamera(context, 'MINUS', 'Use OPTIONAL and filter on an unbound matching variable.');
       fields(context, node, 'type', 'subType', 'patterns');
       for (const pattern of node.patterns) visitPattern(pattern, context);
       return;
@@ -250,7 +308,10 @@ function visitPattern(node: Pattern, context: ValidationContext): void {
       return;
     }
     default:
-      unsupported(context, 'The query uses an unsupported graph pattern.');
+      unsupported(
+        context,
+        `${node.subType.toUpperCase()} is unavailable. Use a local graph pattern on the selected chamber.`,
+      );
   }
 }
 
@@ -371,12 +432,9 @@ function readQuery(text: string, chamber: RawInput['chamber'], implicit: Record<
 }
 
 /** Compile and verify the exact query sent to the chamber, without calling an endpoint. */
-export function prepareRawQuery({ chamber, query: input, limit }: RawInput) {
+function prepareRawQuery({ chamber, query: input, limit }: RawInput) {
   const { query, declared, context } = readQuery(input, chamber, prefixes);
   const notices: Notice[] = [];
-  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
-    unsupported(context, 'The limit parameter must be a positive safe integer.');
-  }
   if (query.subType === 'ask' && limit !== undefined)
     unsupported(context, 'ASK does not accept the limit parameter.');
   if (query.subType === 'select') {

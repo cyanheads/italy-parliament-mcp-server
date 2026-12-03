@@ -104,6 +104,15 @@ export function encodeCursor(tool: string, filters: unknown, after: unknown): st
   ).toString('base64url');
 }
 
+/** Peek at the unvalidated cursor envelope before reconstructing its normalized filters. */
+export function peekCursor(cursor: string): unknown {
+  try {
+    return JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
 function invalidCursor() {
   return validationError(
     'Invalid cursor for these search filters.',

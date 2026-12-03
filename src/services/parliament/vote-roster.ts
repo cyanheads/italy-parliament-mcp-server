@@ -1,6 +1,12 @@
 /** @fileoverview Published ballot positions and group membership on the vote date. */
 
-import { parseMemberId, type VoteKey } from './identifiers.js';
+import {
+  cameraDeputyPrefix,
+  type MemberId,
+  organizationName,
+  parseMemberId,
+  type VoteKey,
+} from './identifiers.js';
 import type { Notice } from './pagination.js';
 import { rdfLiteral } from './sparql-literal.js';
 import {
@@ -12,10 +18,10 @@ import {
   voteSelect,
   voteSet,
 } from './vote-queries.js';
-import type { GetVoteResult, Position, VoteRow } from './vote-schema.js';
+import type { GetVoteResult, Position, RosterSelector, VoteRow } from './vote-schema.js';
 
 type FoundVote = Extract<GetVoteResult, { found: true }>;
-type RosterPosition = FoundVote['positions'][number];
+type RosterPosition = NonNullable<FoundVote['positions']>[number];
 type Group = Pick<RosterPosition, 'group_id' | 'group_name'>;
 
 function nameFromRow(row: Binding | undefined) {
@@ -29,11 +35,9 @@ function memberNames(camera: boolean) {
 }
 
 /** Read the name of a published presiding member without requiring a ballot in the roster. */
-export async function presidingName(vote: VoteKey, id: string, signal: AbortSignal) {
+export async function presidingName(vote: VoteKey, member: MemberId, signal: AbortSignal) {
   const camera = vote.chamber === 'camera';
-  const uri = camera
-    ? `http://dati.camera.it/ocd/deputato.rdf/d${id}_${vote.legislature}`
-    : `http://dati.senato.it/senatore/${id}`;
+  const uri = camera ? `${cameraDeputyPrefix(member)}${vote.legislature}` : member.uri;
   const { rows } = await voteSelect(
     vote.chamber,
     'DISTINCT ?first ?last ?label',
@@ -79,9 +83,7 @@ async function voteGroups(vote: VoteKey, date: string, signal: AbortSignal) {
     const uri = row.group?.value;
     if (!member || !uri) throw invalidVoteData(vote.chamber);
     const publishedName = row.groupName?.value;
-    const group_name = camera
-      ? publishedName?.replace(/ \(\d{2}\.\d{2}\.\d{4}$/u, '')
-      : publishedName;
+    const group_name = publishedName && organizationName(vote.chamber, publishedName);
     const group_id = `${vote.chamber}:${uri.slice(uri.lastIndexOf('/') + 1)}`;
     const available = candidates.get(member) ?? new Map<string, Group>();
     available.set(JSON.stringify([group_id, group_name]), {
@@ -99,11 +101,12 @@ async function voteGroups(vote: VoteKey, date: string, signal: AbortSignal) {
   return groups;
 }
 
-/** Read every published ballot, resolve groups on the vote date and count returned positions. */
+/** Read published ballots and resolve dated group names for the selected positions. */
 export async function readVoteRoster(
   vote: VoteKey,
   row: VoteRow,
   includeGroups: boolean,
+  selector: Exclude<RosterSelector, 'none'>,
   signal: AbortSignal,
 ) {
   const camera = vote.chamber === 'camera';
@@ -117,7 +120,7 @@ export async function readVoteRoster(
       'ORDER BY ?member ?published ?reason ?first ?last ?label',
     ),
     row.date ? voteGroups(vote, row.date, signal) : undefined,
-    camera
+    camera || selector !== 'all'
       ? undefined
       : voteSelect(
           vote.chamber,
@@ -136,11 +139,17 @@ export async function readVoteRoster(
   >();
   const seen = new Set<string>();
   let unassigned = 0;
+  let directionWithheld = false;
   for (const entry of roster.rows) {
     const uri = entry.member?.value;
     const position = positionFromRow(vote.chamber, entry);
     if (!uri || !position) throw invalidVoteData(vote.chamber);
     const { key: member_id } = parseMemberId(uri);
+    directionWithheld ||= position.position === 'voted_direction_withheld';
+    if (typeof selector === 'object') {
+      if ('member_id' in selector && member_id !== selector.member_id) continue;
+      if ('position' in selector && position.position !== selector.position) continue;
+    }
     const exactPosition = JSON.stringify([
       member_id,
       position.published_position,
@@ -174,16 +183,25 @@ export async function readVoteRoster(
       code: 'senate_roster_coverage',
       message: 'The Senate’s published lists omit senators who were absent without leave.',
     });
-  const mismatches = (['for', 'against', 'abstained'] as const).flatMap((position) => {
-    const published = row.tally[position];
-    const counted = totals.get(position) ?? 0;
-    return published !== undefined && published !== counted
-      ? [`${position}: ${published} published, ${counted} roster`]
-      : [];
-  });
+  const withheld = totals.get('voted_direction_withheld') ?? 0;
+  if (directionWithheld)
+    notices.push({
+      code: 'vote_direction_withheld',
+      message: 'The Camera records participation for some members and withholds how they voted.',
+      reference_topic: 'vote_positions',
+    });
+  const mismatches = [];
+  if (selector === 'all' && !withheld) {
+    for (const position of ['for', 'against', 'abstained'] as const) {
+      const published = row.tally[position];
+      const counted = totals.get(position) ?? 0;
+      if (published !== undefined && published !== counted)
+        mismatches.push(`${position}: ${published} published, ${counted} roster`);
+    }
+  }
   const attendance = new Map<string, number>();
   if (camera) {
-    const voting = (totals.get('for') ?? 0) + (totals.get('against') ?? 0);
+    const voting = (totals.get('for') ?? 0) + (totals.get('against') ?? 0) + withheld;
     attendance.set('voting', voting);
     attendance.set('present', voting + (totals.get('abstained') ?? 0));
   } else {
@@ -196,11 +214,13 @@ export async function readVoteRoster(
       );
     }
   }
-  for (const field of ['present', 'voting'] as const) {
-    const published = row.tally[field];
-    const counted = attendance.get(field);
-    if (published !== undefined && counted !== undefined && published !== counted)
-      mismatches.push(`${field}: ${published} published, ${counted} roster`);
+  if (selector === 'all') {
+    for (const field of ['present', 'voting'] as const) {
+      const published = row.tally[field];
+      const counted = attendance.get(field);
+      if (published !== undefined && counted !== undefined && published !== counted)
+        mismatches.push(`${field}: ${published} published, ${counted} roster`);
+    }
   }
   if (mismatches.length)
     notices.push({

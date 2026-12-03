@@ -1,4 +1,7 @@
-/** @fileoverview Retrieve a member's official profiles, timelines, and optional activity counts. */
+/**
+ * @fileoverview Retrieve a member's official profiles, timelines, and optional activity counts.
+ * @module mcp-server/tools/definitions/get-member
+ */
 
 import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -8,12 +11,11 @@ import {
   memberActivity,
   memberActivitySchema,
 } from '../../../services/parliament/member-activity.js';
-import { memberProfileSchema } from '../../../services/parliament/member-profile.js';
 import {
   getMemberProfile,
-  resolveMemberIds,
-  validateMemberTerm,
-} from '../../../services/parliament/members.js';
+  memberProfileSchema,
+} from '../../../services/parliament/member-profile.js';
+import { validateMemberTerm } from '../../../services/parliament/members.js';
 import { noticeSchema } from '../../../services/parliament/pagination.js';
 import { formatResult } from '../../../services/parliament/result-format.js';
 import { sourceSchema, sourcesFor } from '../../../services/parliament/sparql-client.js';
@@ -56,12 +58,19 @@ export const getMemberTool = tool('itparl_get_member', {
       recovery:
         'Use a member_id from itparl_search_members and check the legislatures reference topic.',
     },
+    {
+      reason: 'upstream_rate_limited',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'A chamber SPARQL endpoint rate limited the request.',
+      recovery: 'Wait for the reported retry interval before sending the request again.',
+      retryable: true,
+      thrownBy: 'service',
+    },
   ],
   async handler({ member_id, legislature }, ctx): Promise<z.infer<typeof output>> {
     const id = parseMemberId(member_id);
     validateMemberTerm(legislature);
-    const ids = await resolveMemberIds(id, ctx.signal);
-    const profile = await getMemberProfile(ids, ctx.signal);
+    const { ids, profile } = await getMemberProfile(id, ctx.signal);
     const notices = [...ids.notices];
     const sources = sourcesFor([id.chamber, ...(ids.alternate ? [ids.alternate.chamber] : [])]);
     if (!profile) {

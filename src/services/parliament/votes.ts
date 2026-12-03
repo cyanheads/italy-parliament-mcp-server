@@ -19,6 +19,7 @@ import {
   mergePages,
   type Notice,
   noticeSchema,
+  peekCursor,
 } from './pagination.js';
 import { currentLegislature } from './reference.js';
 import { legislatures } from './reference-data.js';
@@ -37,6 +38,7 @@ import { presidingName, readVoteRoster } from './vote-roster.js';
 import type {
   GetVoteResult,
   PositionCount,
+  RosterSelector,
   SearchVotesInput,
   SearchVotesResult,
   VoteRow,
@@ -58,8 +60,9 @@ const searchCursorSchema = z.strictObject({
   covered: z.array(chamberSchema).min(1).max(2),
   member: z
     .string()
-    .regex(/^(?:camera|senato):\d+$/u)
+    .regex(/^(?:camera:(?:pr)?\d+|senato:\d+)$/u)
     .optional(),
+  termSourceMissing: chamberSchema.optional(),
   memberOmitted: chamberSchema.optional(),
   memberNotices: z.array(noticeSchema),
 });
@@ -79,14 +82,15 @@ function invalid(field: string, message: string) {
   });
 }
 
-function parsePhase(key: string): BillPhase {
+function parsePhase(key: string): BillPhase & { legislature: Legislature } {
   const phase = parseBillKey(key);
-  if (!phase.key || !phase.number || phase.key !== key)
+  if (phase.key !== key || phase.number === undefined || phase.legislature === undefined)
     throw invalid('bill_key', 'Use a canonical bill key such as 19:C.3189.');
   return {
     key,
     number: phase.number,
     chamber: phase.chamber,
+    legislature: phase.legislature,
     ...(phase.uri ? { uri: phase.uri } : {}),
   };
 }
@@ -257,7 +261,7 @@ export async function searchVotes(
 ): Promise<SearchVotesResult> {
   const { limit_applied, notices } = applyLimit(input.limit, 500);
   const bill = input.bill_key ? parsePhase(input.bill_key) : undefined;
-  const billTerm = bill && parseBillKey(bill.key).legislature;
+  const billTerm = bill?.legislature;
   if (input.legislature !== undefined && billTerm !== undefined && input.legislature !== billTerm)
     throw invalid(
       'bill_key',
@@ -283,6 +287,9 @@ export async function searchVotes(
   if (term !== undefined) validateTerm(term);
   if (after && after.term !== term)
     throw invalid('cursor', 'The vote cursor is for another legislature.');
+  let termSourceMissing = after?.termSourceMissing;
+  if (termSourceMissing && (filters.legislature !== undefined || selected.length !== 2))
+    throw invalid('cursor', 'The cursor contains invalid current legislature coverage.');
   const partial = !after && selected.length === 2;
   if (term === undefined) {
     const current = await readChambers(selected, partial, signal, (chamber) =>
@@ -295,6 +302,19 @@ export async function searchVotes(
         'The sources disagree about the current legislature. Supply an explicit legislature.',
       );
     term = terms[0];
+    if (current.notices.length)
+      termSourceMissing = chambers.find(
+        (chamber) => !current.completed.some((source) => source.chamber === chamber),
+      );
+  }
+  if (termSourceMissing) {
+    const foundSource = termSourceMissing === 'senato' ? 'the Camera' : 'the Senate';
+    const missingSource = termSourceMissing === 'senato' ? 'The Senate' : 'The Camera';
+    notices.push({
+      code: 'partial_current_term_coverage',
+      message: `Current legislature ${term} was determined from ${foundSource} only. ${missingSource} could not confirm the current legislature. Restart without a cursor to check both sources, or supply an explicit legislature.`,
+      reference_topic: 'legislatures',
+    });
   }
   if (typeof term !== 'number' || term < 13) {
     return {
@@ -355,6 +375,7 @@ export async function searchVotes(
         root: page.last,
         coverage,
         covered: page.covered,
+        termSourceMissing,
         member: members?.member?.key,
         memberOmitted,
         memberNotices,
@@ -371,13 +392,18 @@ export async function searchVotes(
   };
 }
 
-/** Retrieve a single vote and the complete published member roster. */
+/** Retrieve a single vote with the requested member roster. */
 export async function getVote(
   key: string,
   groupBreakdown: boolean,
   signal: AbortSignal,
+  rosterSelector: RosterSelector = 'all',
 ): Promise<GetVoteResult> {
   const vote = parseVoteKey(key);
+  const selector =
+    typeof rosterSelector === 'object' && 'member_id' in rosterSelector
+      ? { member_id: parseMemberId(rosterSelector.member_id).key }
+      : rosterSelector;
   validateTerm(vote.legislature);
   const sources = sourcesFor([vote.chamber]);
   const [record] =
@@ -397,12 +423,15 @@ export async function getVote(
       ],
     };
   const [roster, presidentName] = await Promise.all([
-    readVoteRoster(vote, record.row, groupBreakdown, signal),
-    record.presiding ? presidingName(vote, record.presiding.id, signal) : undefined,
+    selector === 'none'
+      ? undefined
+      : readVoteRoster(vote, record.row, groupBreakdown, selector, signal),
+    record.presiding ? presidingName(vote, record.presiding, signal) : undefined,
   ]);
-  if (vote.chamber === 'senato') roster.notices.push(senateKindNotice());
+  const notices = roster?.notices ?? [];
+  if (vote.chamber === 'senato') notices.push(senateKindNotice());
   if (record.sittingGap)
-    roster.notices.push({
+    notices.push({
       code: 'sitting_publication_gap',
       message: 'The vote points to a sitting record that is not yet published.',
     });
@@ -410,6 +439,7 @@ export async function getVote(
     found: true,
     ...record.row,
     ...roster,
+    notices,
     sources,
     ...(record.presiding
       ? {
@@ -448,7 +478,7 @@ type BillVotes = {
 
 /** Resolve final, confidence, and optional paged votes against every phase of a bill. */
 export async function findBillVotes(
-  identity: { legislature: Legislature; phases: readonly { key: string }[] },
+  identity: { legislature: Legislature; phases: readonly { key: string }[]; cameraFallback?: true },
   options: BillVoteSelection,
   signal: AbortSignal,
 ): Promise<BillVotes> {
@@ -456,8 +486,14 @@ export async function findBillVotes(
   const { limit_applied, notices } = applyLimit(options.limit, 100);
   const phases = identity.phases.map(({ key }) => parsePhase(key));
   const cursorFilter = { term, phases: phases.map(({ key }) => key), include: 'all_votes' };
+  const cameraFallback = identity.cameraFallback;
   const after = options.cursor
-    ? decodeCursor(options.cursor, billTool, cursorFilter, rootSchema)
+    ? decodeCursor(
+        options.cursor,
+        billTool,
+        cursorFilter,
+        cameraFallback ? billCameraVoteCursor : rootSchema,
+      )
     : undefined;
   if (after && parseVoteKey(after.key).legislature !== term)
     throw invalid('cursor', 'The bill vote cursor is for another legislature.');
@@ -467,7 +503,10 @@ export async function findBillVotes(
       notices: [...notices, historicalCoverage],
       ...(options.all_votes ? { all_votes: { items: [], limit_applied, next_cursor: null } } : {}),
     };
-  const plans = chambers.map((chamber) => ({ chamber, notices: [] }));
+  const plans = (cameraFallback ? (['camera'] as const) : chambers).map((chamber) => ({
+    chamber,
+    notices: [],
+  }));
   const keys: VoteRow[] = [];
   let last: VoteRoot | undefined;
   do {
@@ -483,7 +522,7 @@ export async function findBillVotes(
     keys.push(...page.items);
     last = page.last;
   } while (last);
-  notices.push(senateKindNotice());
+  if (!cameraFallback) notices.push(senateKindNotice());
   if (!options.all_votes) return { key_votes: keys, notices };
   const page = await loadVotePage(
     plans,
@@ -499,8 +538,27 @@ export async function findBillVotes(
     all_votes: {
       items: page.items,
       limit_applied,
-      next_cursor: page.last ? encodeCursor(billTool, cursorFilter, page.last) : null,
+      next_cursor: page.last
+        ? encodeCursor(billTool, cursorFilter, {
+            ...page.last,
+            ...(cameraFallback && { cameraFallback }),
+          })
+        : null,
     },
     notices,
   };
+}
+
+const billCameraVoteCursor = rootSchema
+  .extend({ cameraFallback: z.literal(true) })
+  .refine(({ key }) => key.startsWith('camera:'));
+const billCameraCursorEnvelope = z.object({
+  tool: z.literal(billTool),
+  after: billCameraVoteCursor,
+});
+
+/** Read the pinned Camera contributor and term before resolving the bill for a vote continuation. */
+export function cameraBillVoteCursorTerm(cursor: string) {
+  const envelope = billCameraCursorEnvelope.safeParse(peekCursor(cursor));
+  return envelope.success ? parseVoteKey(envelope.data.after.key).legislature : undefined;
 }

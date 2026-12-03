@@ -1,4 +1,4 @@
-/** @fileoverview Normalize published parliamentary identifiers and their official RDF URIs. */
+/** @fileoverview Normalize published parliamentary identifiers, values, and official RDF URIs. */
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
@@ -14,6 +14,29 @@ export const legislatureSchema = z.union([
 ]);
 
 export type Legislature = z.infer<typeof legislatureSchema>;
+
+export const cameraLegislatureBase = 'http://dati.camera.it/ocd/legislatura.rdf/';
+
+/** Official Camera legislature URI, such as `.../repubblica_09` or `.../regno_05`. */
+export function cameraLegislatureUri(term: Legislature): string {
+  const slug =
+    typeof term === 'number'
+      ? `repubblica_${String(term).padStart(2, '0')}`
+      : term.startsWith('k')
+        ? `regno_${term.slice(1).padStart(2, '0')}`
+        : term;
+  return `${cameraLegislatureBase}${slug}`;
+}
+
+/** Normalize a published date (Camera publishes `YYYYMMDD`) to a valid `YYYY-MM-DD`. */
+export function isoDate(value: string | undefined): string | undefined {
+  return z.iso.date().safeParse(value?.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3')).data;
+}
+
+/** Strip the damaged trailing date fragment the Camera appends to some organization titles. */
+export function organizationName(chamber: Chamber, name: string): string {
+  return chamber === 'camera' ? name.replace(/ \(\d{2}\.\d{2}\.\d{4}$/u, '') : name;
+}
 
 export interface MemberId {
   chamber: Chamber;
@@ -62,40 +85,41 @@ function legislatureFromString(value: string): Legislature | undefined {
 /** Normalize a member key, Camera person or mandate URI, or Senate senator URI. */
 export function parseMemberId(input: string): MemberId {
   const value = input.trim();
-  const key = /^(camera|senato):(\d+)$/u.exec(value);
+  const cameraKey = /^camera:(pr\d+|\d+)$/iu.exec(value)?.[1]?.toLowerCase();
+  const senateKey = /^senato:(\d+)$/iu.exec(value)?.[1];
   const camera =
-    /^https?:\/\/dati\.camera\.it\/ocd\/(?:persona\.rdf\/p(\d+)|deputato\.rdf\/d(\d+)_(?:[1-9]\d*|costituente|k(?:[1-9]|[12]\d|30)))$/u.exec(
+    /^https?:\/\/dati\.camera\.it\/ocd\/(?:persona\.rdf\/p(r?\d+)|deputato\.rdf\/d(r?\d+)_(?:[1-9]\d*|costituente|k(?:[1-9]|[12]\d|30))|deputato\.rdf\/d(r\d+)_0+[1-9]\d*)$/u.exec(
       value,
     );
   const senato = /^https?:\/\/dati\.senato\.it\/senatore\/(\d+)(?:\.html)?$/u.exec(value);
-  const id = key?.[2] ?? camera?.[1] ?? camera?.[2] ?? senato?.[1];
+  const cameraId = cameraKey ?? (camera?.[1] ?? camera?.[2] ?? camera?.[3])?.replace(/^r/u, 'pr');
+  const id = cameraId ?? senateKey ?? senato?.[1];
   if (!id) throw invalidSelector('member_id');
-  const chamber = key?.[1] === 'camera' || camera ? 'camera' : 'senato';
-  const uri =
-    chamber === 'camera'
-      ? `http://dati.camera.it/ocd/persona.rdf/p${id}`
-      : `http://dati.senato.it/senatore/${id}`;
+  const chamber = cameraId ? 'camera' : 'senato';
+  const uri = cameraId
+    ? `http://dati.camera.it/ocd/persona.rdf/p${id.replace(/^pr/u, 'r')}`
+    : `http://dati.senato.it/senatore/${id}`;
   return { chamber, id, key: `${chamber}:${id}`, uri };
+}
+
+/** Prefix of a Camera deputy URI, including the separator before the legislature. */
+export function cameraDeputyPrefix(member: MemberId): string {
+  return `http://dati.camera.it/ocd/deputato.rdf/d${member.id.replace(/^pr/u, 'r')}_`;
 }
 
 /** Normalize a vote key or its published Camera or Senate URI. */
 export function parseVoteKey(input: string): VoteKey {
   const value = input.trim();
+  const cameraKey = /^(?:camera:)?(vs([1-9]\d*)_\d+_\d+)$/iu.exec(value);
   const camera =
-    /^(?:camera:|https?:\/\/dati\.camera\.it\/ocd\/votazione\.rdf\/)(vs([1-9]\d*)_\d+_\d+)$/u.exec(
-      value,
-    );
+    cameraKey ??
+    /^https?:\/\/dati\.camera\.it\/ocd\/votazione\.rdf\/(vs([1-9]\d*)_\d+_\d+)$/u.exec(value);
   const senato =
-    /^(?:senato:|https?:\/\/dati\.senato\.it\/votazione\/)([1-9]\d*-\d+-\d+)(?:\.html)?$/u.exec(
-      value,
-    );
-  const id = camera?.[1] ?? senato?.[1];
+    /^senato:([1-9]\d*-\d+-\d+)$/iu.exec(value) ??
+    /^https?:\/\/dati\.senato\.it\/votazione\/([1-9]\d*-\d+-\d+)(?:\.html)?$/u.exec(value);
+  const id = camera?.[1]?.toLowerCase() ?? senato?.[1];
   const legislature = Number(camera?.[2] ?? senato?.[1]?.split('-')[0]);
-  if (
-    !id ||
-    !Number.isSafeInteger(legislature) ||
-    (value.startsWith('senato:') && value.endsWith('.html'))
-  ) {
+  if (!id || !Number.isSafeInteger(legislature)) {
     throw invalidSelector('key');
   }
   const chamber = camera ? 'camera' : 'senato';
@@ -115,7 +139,7 @@ const cameraAct = new RegExp(
   'u',
 );
 const phaseKey = new RegExp(
-  `^(?:([^:\\s]+):)?(?:([CS])\\s*\\.\\s*|(?:DDL\\s+)?(S)\\s*\\.\\s*|(AC)\\s+)(${cameraBillNumberPattern})$`,
+  `^(?:([^:\\s]+):)?(A\\.\\s*[CS]\\s*\\.|A[CS]|[CS]\\s*\\.|[CS]\\s+|DDL\\s+S\\s*\\.)\\s*(${cameraBillNumberPattern})$`,
   'iu',
 );
 const senateBillNumber = new RegExp(`^${billNumberPattern}$`, 'u');
@@ -128,9 +152,9 @@ export function parseBillKey(input: string): BillKey {
   const cameraUri = cameraAct.exec(value);
   const phase = phaseKey.exec(value);
   const term = cameraUri?.[1] ?? phase?.[1];
-  const selectedNumber = cameraUri?.[2] ?? phase?.[5];
+  const selectedNumber = cameraUri?.[2] ?? phase?.[3];
   const legislature = term === undefined ? undefined : legislatureFromString(term);
-  const chamber = (phase?.[2] ?? phase?.[3])?.toUpperCase() === 'S' ? 'senato' : 'camera';
+  const chamber = phase?.[2]?.toUpperCase().includes('S') ? 'senato' : 'camera';
   if (
     !selectedNumber ||
     (term !== undefined && legislature === undefined) ||

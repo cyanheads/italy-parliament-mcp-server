@@ -3,9 +3,15 @@
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
 import type { BillIdentity } from './bill-index.js';
-import { cameraLegislature } from './bill-query.js';
 import type { DebateInput } from './debate-schema.js';
-import { type Legislature, type MemberId, parseBillKey } from './identifiers.js';
+import {
+  cameraDeputyPrefix,
+  cameraLegislatureUri,
+  isoDate,
+  type Legislature,
+  type MemberId,
+  parseBillKey,
+} from './identifiers.js';
 import { legislatures } from './reference-data.js';
 import { type Chamber, type RdfTerm, select } from './sparql-client.js';
 import { rdfLiteral, searchTerms } from './sparql-literal.js';
@@ -16,9 +22,8 @@ const graph = `FROM <${ocd}>`;
 const senatePrefixes = `PREFIX osr:<${osr}osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>`;
 const prefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<${osr}osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>`;
 const rootPrefixes = { camera: `${ocd}discussione.rdf/`, senato: `${osr}intervento/` };
-const dateSchema = z.union([z.literal(''), z.iso.date()]);
 export const debateAfter = z.strictObject({
-  date: dateSchema,
+  date: z.union([z.literal(''), z.iso.date()]),
   key: z.string().regex(/^(camera|senato):[\w.-]+$/u),
 });
 export type DebateAfter = z.infer<typeof debateAfter>;
@@ -75,12 +80,12 @@ function cameraPattern(
     'OPTIONAL { ?sitting dc:date ?sittingDay } OPTIONAL { ?debate ocd:startDate ?debateDay }',
     'BIND(COALESCE(STR(?sittingDay), STR(?debateDay), "") AS ?day)',
   ];
-  if (term !== undefined) clauses.push(`FILTER(?term = <${cameraLegislature(term)}>)`);
+  if (term !== undefined) clauses.push(`FILTER(?term = <${cameraLegislatureUri(term)}>)`);
   if (sitting) clauses.push(`FILTER(?sitting = <${sitting}>)`);
   if (speaker)
     clauses.push(
       '?root ocd:rif_intervento/ocd:rif_deputato ?selectedSpeaker .',
-      `FILTER(STRSTARTS(STR(?selectedSpeaker), ${rdfLiteral(`${ocd}deputato.rdf/d${speaker.id}_`)}))`,
+      `FILTER(STRSTARTS(STR(?selectedSpeaker), ${rdfLiteral(cameraDeputyPrefix(speaker))}))`,
     );
   if (input.query) {
     clauses.push('?root dc:title ?searchTitle .');
@@ -136,19 +141,16 @@ export async function selectDebateRoots(
     if (!id || !sitting || !rawTerm) invalidDebateData(chamber);
     const legislature = legislatures.find(
       ({ legislature }) =>
-        rawTerm === (camera ? cameraLegislature(legislature) : String(legislature)),
+        rawTerm === (camera ? cameraLegislatureUri(legislature) : String(legislature)),
     )?.legislature;
-    const rawDate = row.day?.value ?? '';
-    const normalized = dateSchema.safeParse(
-      rawDate.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3'),
-    );
-    if (legislature === undefined || !normalized.success) invalidDebateData(chamber);
+    const date = row.day?.value ? isoDate(row.day.value) : '';
+    if (legislature === undefined || date === undefined) invalidDebateData(chamber);
     return {
       chamber,
       id,
       legislature,
       sitting,
-      position: { date: normalized.data, key: debateRecordKey(chamber, id, rootPrefixes[chamber]) },
+      position: { date, key: debateRecordKey(chamber, id, rootPrefixes[chamber]) },
     };
   });
 }

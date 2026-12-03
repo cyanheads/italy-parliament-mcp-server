@@ -30,9 +30,9 @@ export interface SenatePhase extends BillPhase {
   shortTitle?: string;
 }
 
-/** The verified membership edge and its order belong to the iter's intermediate node. */
-function step(root: string, phase: string, n: string) {
-  return `${root} osr:fase ?step${n} . ?step${n} osr:ddl ${phase}; osr:progrIter ?order${n} .`;
+/** Positive iter steps are ordered phases. The Senate also links cross-references at negative positions. */
+function orderedPhase(root: string, phase: string, n: string) {
+  return `${root} osr:fase ?step${n} . ?step${n} osr:ddl ${phase}; osr:progrIter ?order${n} . FILTER(?order${n} > 0)`;
 }
 
 const senateNature: Record<NonNullable<BillFilters['nature']>, string> = {
@@ -64,7 +64,7 @@ async function matchingTitleRoots(term: number, query: string, signal: AbortSign
       'senato',
       `PREFIX osr:<${osr}> SELECT DISTINCT ?root ?title WHERE {
         ?phase osr:legislatura ${term}; osr:titolo ?title .
-        ?step osr:ddl ?phase . ?root osr:fase ?step .
+        ${orderedPhase('?root', '?phase', 'Title')}
       } ORDER BY STR(?root) STR(?title) LIMIT ${size} OFFSET ${offset}`,
       signal,
     );
@@ -130,11 +130,11 @@ export async function searchSenateBills(
       `?first osr:iniziativa ?initiator . ?initiator osr:tipoIniziativa ?initiative .
       FILTER(REGEX(STR(?initiative), "${initiative === 'government' ? 'govern' : 'parlament|deputat|senator'}", "i"))`,
     status &&
-      `${step('?root', '?latest', 'Latest')} ?latest osr:statoDdl ?status .
+      `${orderedPhase('?root', '?latest', 'Latest')} ?latest osr:statoDdl ?status .
       FILTER(STR(?status) = ${rdfLiteral(status)})
-      OPTIONAL { ${step('?root', '?later', 'Later')} FILTER(?orderLater > ?orderLatest) }
+      OPTIONAL { ${orderedPhase('?root', '?later', 'Later')} FILTER(?orderLater > ?orderLatest) }
       FILTER(!BOUND(?later))`,
-    signer && `${step('?root', '?signed', 'Signed')} ${phaseMatch(signer)}`,
+    signer && `${orderedPhase('?root', '?signed', 'Signed')} ${phaseMatch(signer)}`,
     dateFilters(filters, date),
   ]
     .filter(Boolean)
@@ -143,7 +143,7 @@ export async function searchSenateBills(
     const previous = boundary;
     const { rows } = await senateSelect(
       `?root (${date} AS ?date)`,
-      `${step('?root', '?first', 'First')}
+      `${orderedPhase('?root', '?first', 'First')}
         ?first osr:legislatura ?term . FILTER(STR(?term) = "${term}")
         FILTER(?orderFirst = 1)
         OPTIONAL { ?first osr:dataPresentazione ?presented }
@@ -177,7 +177,7 @@ export async function resolveSenateIter(
       FILTER(STR(?key) = ${rdfLiteral(selector.phase)} && STR(?term) = "${selector.term}")`;
   const { rows } = await senateSelect(
     '?root ?term',
-    `${step('?root', '?phase', 'Matched')} ${condition}
+    `${orderedPhase('?root', '?phase', 'Matched')} ${condition}
     ${'uri' in selector ? '?phase osr:legislatura ?term .' : ''}`,
     'LIMIT 2',
     signal,
@@ -260,7 +260,7 @@ export async function readSenateIters(roots: readonly string[], term: number, si
       `PREFIX osr:<${osr}> PREFIX owl:<http://www.w3.org/2002/07/owl#>
       PREFIX iter:<${senateIterPrefix}> SELECT DISTINCT
       ?root ?phase ?orderRead ?key ?title ?page ?stage ?nature ?initiative ?presented ?status ?statusDate ?shortTitle WHERE {
-        ${step('?root', '?phase', 'Read')} FILTER(?root IN (${terms.join(', ')}))
+        ${orderedPhase('?root', '?phase', 'Read')} FILTER(?root IN (${terms.join(', ')}))
         ?phase osr:fase ?key; osr:titolo ?title .
         OPTIONAL { ?phase owl:sameAs ?page FILTER(REGEX(STR(?page), "^https?://", "i")) }
         OPTIONAL { ?phase osr:presentatoTrasmesso ?stage } OPTIONAL { ?phase osr:natura ?nature }
@@ -310,7 +310,7 @@ export async function senateSignedBills(
   for (;;) {
     const { rows } = await senateSelect(
       withRole ? '?root ?key ?first' : '?root ?key',
-      `${step('?root', '?signed', 'Signed')}
+      `${orderedPhase('?root', '?signed', 'Signed')}
       ${phaseMatch(signer)} ?signed osr:legislatura ?term; osr:fase ?key .
       FILTER(STR(?term) = "${term}") ${first}
       ${

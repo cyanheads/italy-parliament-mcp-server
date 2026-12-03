@@ -2,20 +2,28 @@
 
 import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 
-function collectLinks(value: unknown, links: Set<string>) {
+function collectLinks(value: unknown, links: Map<string, string>, field: string) {
   if (typeof value === 'string') {
-    if (/^https?:\/\/[^\s]+$/iu.test(value) && URL.canParse(value)) links.add(value);
+    if (!links.has(value) && /^https?:\/\/[^\s]+$/iu.test(value)) {
+      const url = URL.parse(value);
+      if (url)
+        links.set(value, `${field.replaceAll('_', ' ')} ${links.size + 1} · ${url.hostname}`);
+    }
+  } else if (Array.isArray(value)) {
+    for (const entry of value) collectLinks(entry, links, field);
   } else if (value && typeof value === 'object') {
-    for (const entry of Object.values(value)) collectLinks(entry, links);
+    for (const [key, entry] of Object.entries(value)) {
+      collectLinks(entry, links, key === 'url' || key === 'value' ? field : key);
+    }
   }
 }
 
 /** Fence the full JSON envelope so publisher text remains inert and machine-readable. */
 export function formatResult(value: unknown): { type: 'text'; text: string }[] {
-  const links = new Set<string>();
-  collectLinks(value, links);
+  const links = new Map<string, string>();
+  collectLinks(value, links, 'link');
   const json = JSON.stringify(value, null, 2);
-  const linked = [...links].map((url) => `- ${markdownLink(url, url)}`).join('\n');
+  const linked = [...links].map(([url, label]) => `- ${markdownLink(label, url)}`).join('\n');
   return [
     {
       type: 'text',

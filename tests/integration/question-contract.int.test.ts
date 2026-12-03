@@ -283,6 +283,45 @@ it('finds acts by a co-signer, returns the first signer, and continues past an e
   expect(requests).toHaveLength(readCount);
 });
 
+it('names the legislature floor and the member and Camera-only filter exclusions', async () => {
+  const requests = installSparqlFixture((query) => {
+    expect(query).toContain('deputato.rdf/dr4189_');
+    return [];
+  });
+  for (const [chamber, legislature, first] of [
+    ['camera', 6, 7],
+    ['senato', 12, 13],
+  ] as const) {
+    const result = await runToolContract(searchQuestionsTool, { chamber, legislature });
+    expect(expectParity(result)).toMatchObject({
+      items: [],
+      sources: [],
+      notices: expect.arrayContaining([
+        {
+          code: 'question_coverage',
+          reference_topic: 'question_types',
+          message: expect.stringContaining(`legislature ${first}`),
+        },
+      ]),
+    });
+  }
+  expect(requests).toHaveLength(0);
+  const result = await runToolContract(searchQuestionsTool, {
+    chamber: 'both',
+    member_id: 'camera:pr4189',
+    addressee: 'difesa',
+    concluded: false,
+  });
+  expect(expectParity(result)).toMatchObject({
+    items: [],
+    sources: [expect.objectContaining({ chamber: 'camera' })],
+  });
+  for (const field of ['member_id', 'addressee', 'concluded']) {
+    expect(resultText(result)).toContain(field);
+  }
+  expect(requests).toHaveLength(1);
+});
+
 it('distinguishes an empty capped search from a conflicting selector and source failure', async () => {
   const requests = installSparqlFixture((query, chamber) => {
     if (chamber === 'senato')

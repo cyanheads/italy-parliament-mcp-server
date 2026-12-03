@@ -1,5 +1,6 @@
 /** @fileoverview Map published debate statements and attach official documents. */
 
+import { cameraText } from './camera-text.js';
 import {
   cameraInterventions,
   type DebateBinding,
@@ -19,15 +20,7 @@ type Speaker = CameraRow['speakers'][number];
 type SittingLink = CameraRow['sitting']['links'][number];
 
 function grouped(rows: DebateBinding[], chamber: Chamber) {
-  const groups = new Map<string, DebateBinding[]>();
-  for (const row of rows) {
-    const root = row.root?.value;
-    if (!root) invalidDebateData(chamber);
-    const group = groups.get(root) ?? [];
-    group.push(row);
-    groups.set(root, group);
-  }
-  return groups;
+  return Map.groupBy(rows, (row) => row.root?.value || invalidDebateData(chamber));
 }
 
 function publishedUrl(value?: string) {
@@ -78,13 +71,21 @@ function cameraRecord(
     const urls = [
       ...new Set([...(direct ? [direct] : []), ...(body === 'committee' ? discussionLinks : [])]),
     ];
-    const title = row.title?.value.replace(/^intervento\s+di\s+/iu, '').trim();
+    const title =
+      row.title &&
+      cameraText(row.title.value)
+        .replace(/^intervento\s+di\s+/iu, '')
+        .trim();
     const identities: Pick<Speaker, 'kind' | 'name' | 'member_id'>[] = [];
     if (row.deputy) {
-      const deputy = row.deputy.value.match(/\/deputato\.rdf\/d(\d+)_/u)?.[1];
+      const deputy = row.deputy.value.match(/\/deputato\.rdf\/d(r?\d+)_/u)?.[1];
       const name = title || [row.first?.value, row.last?.value].filter(Boolean).join(' ');
       if (!name) invalidDebateData('camera');
-      identities.push({ kind: 'deputy', name, ...(deputy && { member_id: `camera:${deputy}` }) });
+      identities.push({
+        kind: 'deputy',
+        name,
+        ...(deputy && { member_id: `camera:${deputy.replace(/^r/u, 'pr')}` }),
+      });
     }
     if (row.government) {
       const name = title || row.governmentName?.value;
@@ -115,7 +116,7 @@ function cameraRecord(
     key: root.position.key,
     chamber: 'camera',
     legislature: root.legislature,
-    title,
+    title: cameraText(title),
     sitting: {
       key,
       body,

@@ -7,7 +7,6 @@ import {
   billDetailCache,
   billPrefixes,
   cameraActPrefix,
-  cameraLegislature,
   compareBillOrder,
   invalidBillData,
   ocd,
@@ -16,8 +15,11 @@ import {
   uniqueRecords,
 } from './bill-query.js';
 import type { BillPhase } from './bill-schema.js';
+import { cameraText } from './camera-text.js';
 import {
   cameraBillNumberPattern,
+  cameraDeputyPrefix,
+  cameraLegislatureUri,
   type Legislature,
   type MemberId,
   parseBillKey,
@@ -40,15 +42,22 @@ const latestState = `${state}
       (COALESCE(STR(?newDate), "") = COALESCE(STR(?statusDate), "") && STR(?newer) > STR(?event)))
   }`;
 
-const cameraNature: Record<NonNullable<BillFilters['nature']>, string> = {
-  ordinaria: 'legge_ordinaria$',
-  conversione_di_decreto_legge: 'conversione',
-  bilancio: 'bilancio',
-  costituzionale: 'costituzionale',
-};
+const cameraNature = {
+  ordinaria: ['proposta_legge_ordinaria', 'disegno_legge_ordinario'],
+  costituzionale: ['proposta_legge_costituzionale', 'disegno_legge_costituzionale'],
+} as const;
+
+/** Camera only publishes ordinary and constitutional nature values, starting in legislature 16. */
+export function cameraBillNature(term: Legislature, nature: NonNullable<BillFilters['nature']>) {
+  if (typeof term !== 'number' || term < 16)
+    return { message: `Camera does not publish bill nature for legislature ${term}.` };
+  if (nature === 'bilancio' || nature === 'conversione_di_decreto_legge')
+    return { message: `Camera does not publish a separate bill nature value for ${nature}.` };
+  return { values: cameraNature[nature] };
+}
 
 function cameraTerm(term: Legislature) {
-  return `?root ocd:rif_leg <${cameraLegislature(term)}> .`;
+  return `?root ocd:rif_leg <${cameraLegislatureUri(term)}> .`;
 }
 
 function cameraSelect(
@@ -68,11 +77,15 @@ function cameraSelect(
 
 function signaturePattern(member: MemberId, term: Legislature) {
   const person = rdfLiteral(member.uri);
-  const deputy = rdfLiteral(`${ocd}deputato.rdf/d${member.id}_${term}`);
+  const deputyPrefix = cameraDeputyPrefix(member);
+  // Kingdom deputy suffixes use published numbers such as 8 and 08 for the same legislature.
+  const deputy = member.id.startsWith('pr')
+    ? `STRSTARTS(STR(?signer), ${rdfLiteral(deputyPrefix)})`
+    : `STR(?signer) = ${rdfLiteral(`${deputyPrefix}${term}`)}`;
   return `?root ?role ?signer .
     FILTER(?role IN (ocd:primo_firmatario, ocd:altro_firmatario))
     OPTIONAL { ?signer ocd:rif_persona ?person }
-    FILTER(STR(?signer) = ${person} || STR(?signer) = ${deputy} || STR(?person) = ${person})`;
+    FILTER(STR(?signer) = ${person} || ${deputy} || STR(?person) = ${person})`;
 }
 
 function cameraTitle(row: BillBindings, root: string, order = 1): BillPhase {
@@ -90,7 +103,7 @@ function cameraTitle(row: BillBindings, root: string, order = 1): BillPhase {
     chamber: 'camera',
     number: textField(row, 'number') ?? parsed.number,
     order,
-    title,
+    title: cameraText(title),
     uri: root,
     ...(page_url && { page_url }),
     ...(nature && { nature }),
@@ -121,13 +134,24 @@ export async function searchCameraBills(
 ) {
   const { query, nature, initiative, status, date_from, date_to } = filters;
   const sameDate = date_from && date_from === date_to;
+  const natureValues = nature && cameraBillNature(term, nature).values;
+  if (nature && !natureValues) return [];
   const conditions = [
     cameraTerm(term),
     `FILTER(REGEX(STR(?root), ${rdfLiteral(`^${cameraActPrefix.replaceAll('.', '[.]')}${term}_${cameraBillNumberPattern}$`)}))`,
     query &&
       `?root dc:title ?indexedTitle . ?indexedTitle bif:contains ${textIndexExpression(query)} .`,
-    nature &&
-      `?root ocd:rif_natura ?n . FILTER(REGEX(STR(?n), ${rdfLiteral(cameraNature[nature])}, "i"))`,
+    natureValues &&
+      `?root ocd:rif_natura ?n . VALUES ?n { ${natureValues.map((value) => `<${ocd}natura.rdf/${value}>`).join(' ')} }`,
+    /** Camera also publishes incoming Senate phases. Use the origin evidence on the act. */
+    typeof term === 'number' &&
+      term >= 13 &&
+      filters.origin === 'camera' &&
+      `?root ocd:iniziativa ?publishedInitiative .
+      FILTER NOT EXISTS { ?root ocd:rif_trasmissione ?incoming .
+        OPTIONAL { ?incoming (dcterms:provenance|dc:provenance) ?from }
+        FILTER(!BOUND(?from) || LCASE(STR(?from)) = "senato") }
+      FILTER(!REGEX(STR(?title), "^\\\\s*S[.]\\\\s*[0-9]", "i"))`,
     initiative &&
       `?root ocd:iniziativa ?i . FILTER(REGEX(STR(?i), "${initiative === 'government' ? 'govern' : 'parlament'}", "i"))`,
     status && `${latestState} FILTER(STR(?status) = ${rdfLiteral(status)})`,
@@ -209,10 +233,11 @@ export async function cameraSignedBills(member: MemberId, term: Legislature, sig
 
 function cameraMember(uri: string | undefined): string | undefined {
   const id =
-    /^https?:\/\/dati\.camera\.it\/ocd\/(?:persona\.rdf\/p(\d+)|deputato\.rdf\/d(\d+)_.+)$/u.exec(
+    /^https?:\/\/dati\.camera\.it\/ocd\/(?:persona\.rdf\/p(r?\d+)|deputato\.rdf\/d(r?\d+)_.+)$/u.exec(
       uri ?? '',
     );
-  return id ? `camera:${id[1] ?? id[2]}` : undefined;
+  const token = id?.[1] ?? id?.[2];
+  return token === undefined ? undefined : `camera:${token.replace(/^r/u, 'pr')}`;
 }
 
 const personNames =
@@ -319,7 +344,13 @@ export async function hydrateCameraBills(phases: readonly BillPhase[], signal: A
           const url = row.link?.value;
           const label = textField(row, 'label');
           return url && (row.version || /\.pdf($|[?#])/iu.test(url))
-            ? [{ kind: textField(row, 'type') ?? 'pdf', url, ...(label && { label }) }]
+            ? [
+                {
+                  kind: textField(row, 'type') ?? 'pdf',
+                  url,
+                  ...(label && { label: cameraText(label) }),
+                },
+              ]
             : [];
         }),
       );

@@ -14,6 +14,7 @@ export const votePositions = [
   'did_not_take_part',
   'presiding',
   'present_not_voting',
+  'voted_direction_withheld',
   'other',
 ] as const;
 
@@ -149,7 +150,25 @@ export const searchVotesOutput = z.strictObject({
   ...envelopeFields,
 });
 
+const rosterSelector = z
+  .union([
+    z.literal('all').describe('Return the complete published roster.'),
+    z.literal('none').describe('Omit the roster and its derived counts.'),
+    z
+      .strictObject({
+        member_id: z.string().trim().min(1).describe('Chamber-qualified member identifier.'),
+      })
+      .describe('Return positions for this member.'),
+    z
+      .strictObject({
+        position: positionFields.position,
+      })
+      .describe('Return positions with this normalized value.'),
+  ])
+  .describe('Select the complete published roster, omit it, or filter by member or position.');
+
 export const getVoteInput = z.strictObject({
+  roster: rosterSelector.default('all'),
   key: z
     .string()
     .trim()
@@ -178,8 +197,9 @@ const foundVote = voteRowSchema.extend({
         })
         .describe('Member position and political group on the vote date.'),
     )
-    .describe('Positions in the published vote roster.'),
-  position_counts: z.array(positionCount).describe('Counts across the returned roster.'),
+    .optional()
+    .describe('Returned positions when the roster is requested.'),
+  position_counts: z.array(positionCount).optional().describe('Counts across the returned roster.'),
   group_breakdown: z
     .array(
       z
@@ -205,7 +225,17 @@ const missingVote = z.strictObject({
   key: z.string().describe('Canonical requested vote key.'),
   ...envelopeFields,
 });
-const voteLookupResult = z.discriminatedUnion('found', [foundVote, missingVote]);
+const voteLookupResult = z
+  .discriminatedUnion('found', [foundVote, missingVote])
+  .refine(
+    (value) =>
+      !value.found ||
+      (value.positions !== undefined && value.position_counts !== undefined) ||
+      (value.positions === undefined &&
+        value.position_counts === undefined &&
+        value.group_breakdown === undefined),
+    { message: 'Roster rows and counts are returned together.' },
+  );
 
 export const getVoteOutput = foundVote
   .partial()
@@ -223,4 +253,5 @@ export type Position = z.infer<typeof positionSchema>;
 export type PositionCount = z.infer<typeof positionCount>;
 export type SearchVotesInput = z.infer<typeof searchVotesInput>;
 export type SearchVotesResult = z.infer<typeof searchVotesOutput>;
+export type RosterSelector = z.infer<typeof rosterSelector>;
 export type GetVoteResult = z.infer<typeof voteLookupResult>;

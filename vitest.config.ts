@@ -38,6 +38,7 @@ export default mergeConfig(
           test: {
             name: 'integration',
             include: ['tests/integration/**/*.test.ts'],
+            setupFiles: ['./tests/integration/parliament-contract-fixture.ts'],
             maxWorkers: 1,
             testTimeout: 30_000,
           },

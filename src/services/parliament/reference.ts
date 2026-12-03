@@ -3,7 +3,15 @@
 import { Buffer } from 'node:buffer';
 import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
-import { type Legislature, legislatureSchema } from './identifiers.js';
+import { partialCoverageSchema } from './federation.js';
+import {
+  cameraLegislatureBase,
+  cameraLegislatureUri,
+  isoDate,
+  type Legislature,
+  legislatureSchema,
+  organizationName,
+} from './identifiers.js';
 import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from './pagination.js';
 import {
   bundledReference,
@@ -24,7 +32,6 @@ const name = 'itparl_list_reference';
 const chambers = ['camera', 'senato'] as const;
 const ttlMs = 24 * 60 * 60 * 1000;
 const ocd = 'http://dati.camera.it/ocd/';
-const cameraLegislature = `${ocd}legislatura.rdf/`;
 const prefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<http://dati.senato.it/osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX dcterms:<http://purl.org/dc/terms/>`;
 
 type BundledTopic = keyof typeof bundledReference;
@@ -34,22 +41,11 @@ type Organization = z.infer<typeof referenceRows.groups>;
 type Vocabulary = z.infer<typeof referenceRows.bill_statuses>;
 
 const sortable = z.tuple([z.string(), z.string(), z.string(), z.string(), z.string(), z.string()]);
-const coverageNotice = z.strictObject({
-  code: z.literal('partial_source_coverage'),
-  chamber: chamberSchema,
-  reason: z.enum([
-    'upstream_rate_limited',
-    'upstream_unavailable',
-    'upstream_timeout',
-    'upstream_invalid_response',
-    'upstream_response_too_large',
-  ]),
-});
 const cursorState = z.strictObject({
   chamber: chamberSchema,
   sort: sortable,
   covered: z.array(chamberSchema).min(1).max(2),
-  coverage: z.array(coverageNotice).max(1),
+  coverage: z.array(partialCoverageSchema).max(1),
 });
 
 function unavailableReference(chamber: Chamber) {
@@ -70,8 +66,8 @@ function invalidSelector(field: string, message: string) {
 }
 
 function fromCameraTerm(value: string): Legislature | undefined {
-  if (!value.startsWith(cameraLegislature)) return;
-  const key = value.slice(cameraLegislature.length);
+  if (!value.startsWith(cameraLegislatureBase)) return;
+  const key = value.slice(cameraLegislatureBase.length);
   const republic = /^repubblica_(\d+)$/u.exec(key);
   const kingdom = /^regno_(\d+)$/u.exec(key);
   return legislatureSchema.safeParse(
@@ -83,7 +79,7 @@ function fromCameraTerm(value: string): Legislature | undefined {
 export async function currentLegislature(chamber: Chamber, signal: AbortSignal): Promise<number> {
   const text =
     chamber === 'camera'
-      ? `SELECT ?term FROM <${ocd}> WHERE { ?term a ocd:legislatura; ocd:startDate ?start . FILTER(STRSTARTS(STR(?term), ${rdfLiteral(`${cameraLegislature}repubblica_`)})) } ORDER BY DESC(?start) LIMIT 1`
+      ? `SELECT ?term FROM <${ocd}> WHERE { ?term a ocd:legislatura; ocd:startDate ?start . FILTER(STRSTARTS(STR(?term), ${rdfLiteral(`${cameraLegislatureBase}repubblica_`)})) } ORDER BY DESC(?start) LIMIT 1`
       : 'SELECT (MAX(?leg) AS ?term) WHERE { ?act a osr:Ddl; osr:legislatura ?leg . }';
   const { rows } = await select(chamber, `${prefixes} ${text}`, signal, { ttlMs });
   const rawTerm = rows[0]?.term?.value;
@@ -159,15 +155,7 @@ function termFilter(
   organization: boolean,
   legislature: NonNullable<Legislature>,
 ): string {
-  if (chamber === 'camera') {
-    const uri =
-      typeof legislature === 'number'
-        ? `repubblica_${String(legislature).padStart(2, '0')}`
-        : legislature.startsWith('k')
-          ? `regno_${legislature.slice(1).padStart(2, '0')}`
-          : legislature;
-    return `FILTER(?term = <${cameraLegislature}${uri}>)`;
-  }
+  if (chamber === 'camera') return `FILTER(?term = <${cameraLegislatureUri(legislature)}>)`;
   if (!organization) return `FILTER(STR(?term) = ${rdfLiteral(String(legislature))})`;
   const interval = legislatures.find((entry) => entry.legislature === legislature);
   if (!interval)
@@ -178,18 +166,14 @@ function termFilter(
   return `FILTER((!BOUND(?end) || STR(?end) >= ${rdfLiteral(interval.start_on)}) ${interval.end_on ? `&& STR(?start) <= ${rdfLiteral(interval.end_on)}` : ''})`;
 }
 
-function date(value: string): string | undefined {
-  return z.iso.date().safeParse(value.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3')).data;
-}
-
 function normalizeOrganization(
   chamber: Chamber,
   sort: z.infer<typeof sortable>,
   filter: Legislature | undefined,
 ): Organization {
   const [id, name, start, end, abbreviation, term] = sort;
-  const start_on = date(start);
-  const end_on = date(end);
+  const start_on = isoDate(start);
+  const end_on = isoDate(end);
   const legislature =
     chamber === 'camera'
       ? fromCameraTerm(term)
@@ -208,7 +192,7 @@ function normalizeOrganization(
     chamber,
     legislature,
     key: `${chamber}:${id.slice(id.lastIndexOf('/') + 1)}`,
-    name: chamber === 'camera' ? name.replace(/ \(\d{2}\.\d{2}\.\d{4}$/u, '') : name,
+    name: organizationName(chamber, name),
     ...(start_on && { start_on }),
     ...(end_on && { end_on }),
     ...(abbreviation && { abbreviation }),
@@ -355,7 +339,7 @@ export async function listReference(
     } else if (page?.status === 'rejected') {
       const error: unknown = page.reason;
       const reason = error instanceof McpError ? error.data?.reason : undefined;
-      const notice = coverageNotice.safeParse({
+      const notice = partialCoverageSchema.safeParse({
         code: 'partial_source_coverage',
         chamber: source,
         reason,

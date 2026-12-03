@@ -1,8 +1,7 @@
 /** @fileoverview Source contracts, date ordering, and safe query terms for bill adapters. */
 import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { z } from 'zod';
 import type { SearchBillsInput } from './bill-schema.js';
-import type { Legislature } from './identifiers.js';
+import { isoDate } from './identifiers.js';
 import { type Chamber, type RdfTerm, select } from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 
@@ -33,24 +32,13 @@ export function invalidBillData(chamber: Chamber): never {
   });
 }
 
-export function cameraLegislature(term: Legislature): string {
-  const name =
-    typeof term === 'number'
-      ? `repubblica_${String(term).padStart(2, '0')}`
-      : term.startsWith('k')
-        ? `regno_${term.slice(1).padStart(2, '0')}`
-        : term;
-  return `${ocd}legislatura.rdf/${name}`;
-}
-
 export function textField(row: BillBindings, key: string): string | undefined {
   const value = row[key]?.value;
   return value?.trim() ? value : undefined;
 }
 
 export function billDate(row: BillBindings, key: string): string | undefined {
-  const value = textField(row, key)?.trim();
-  return z.iso.date().safeParse(value?.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3')).data;
+  return isoDate(textField(row, key)?.trim());
 }
 
 export function dateFilters(filters: BillFilters, term: string): string {
@@ -83,18 +71,6 @@ export function billBatch(values: readonly string[], variable: string): string {
   return `FILTER(STR(?${variable}) IN (${values.map(rdfLiteral).join(', ')}))`;
 }
 
-export function groupBillRows(rows: BillBindings[], chamber: Chamber): Map<string, BillBindings[]> {
-  const byRoot = new Map<string, BillBindings[]>();
-  for (const row of rows) {
-    const root = row.root?.value;
-    if (!root) invalidBillData(chamber);
-    const group = byRoot.get(root) ?? [];
-    group.push(row);
-    byRoot.set(root, group);
-  }
-  return byRoot;
-}
-
 /** Read nested collections using published field tuples as opaque continuation keys. */
 export async function readBillCollection(
   chamber: Chamber,
@@ -121,7 +97,8 @@ export async function readBillCollection(
       billDetailCache,
     );
     collected.push(...rows);
-    if (rows.length < 500) return groupBillRows(collected, chamber);
+    if (rows.length < 500)
+      return Map.groupBy(collected, (row) => row.root?.value || invalidBillData(chamber));
     const last = rows.at(-1)?.sort?.value;
     if (!last || (previous !== undefined && last <= previous)) invalidBillData(chamber);
     previous = last;
