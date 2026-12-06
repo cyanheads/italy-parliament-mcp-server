@@ -206,6 +206,9 @@ async function loadVotePage(
   );
   const notices = [...reads.notices];
   let contributors = reads.completed;
+  const preferredBills = filter.phases?.length
+    ? new Set(filter.phases.map(({ key }) => key))
+    : undefined;
   for (;;) {
     const page = mergePages(
       contributors.map(({ value }) => value.roots),
@@ -225,6 +228,7 @@ async function loadVotePage(
           keys,
           planByChamber.get(chamber)?.member,
           signal,
+          preferredBills,
         );
         const byKey = new Map(records.map(({ row }) => [row.key, row]));
         if (

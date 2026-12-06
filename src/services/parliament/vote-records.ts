@@ -68,11 +68,28 @@ function existsFlag(value: string | undefined) {
   return value === '1' || value === 'true';
 }
 
+const billKeyParts = /^[^:]+:([CS])\.(\d+)(.*)$/u;
+
+function compareBillPhaseKey(left: string, right: string): number {
+  const a = billKeyParts.exec(left);
+  const b = billKeyParts.exec(right);
+  if (a && b) {
+    const numberDiff = Number(a[2]) - Number(b[2]);
+    if (numberDiff !== 0) return numberDiff;
+    if (a[1] !== b[1]) return a[1] === 'C' ? -1 : 1;
+    const suffixA = a[3] ?? '';
+    const suffixB = b[3] ?? '';
+    if (suffixA !== suffixB) return suffixA < suffixB ? -1 : 1;
+  }
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function normalizeVote(
   vote: VoteKey,
   metadata: Binding[],
   links: Binding[],
   positions: Binding[],
+  preferredBills?: ReadonlySet<string>,
 ): HydratedVote {
   const { chamber, legislature, key } = vote;
   const camera = chamber === 'camera';
@@ -133,16 +150,23 @@ function normalizeVote(
       if (phase.key) matchingLinks.add(phase.key);
     }
   }
-  const linked = [...matchingLinks][0];
-  const parsed = (camera ? links.length === 0 : matchingLinks.size === 0)
+  const sortedLinks = [...matchingLinks].sort(compareBillPhaseKey);
+  const linkBasis = camera ? ('linked' as const) : ('agenda_item' as const);
+  const linked =
+    (preferredBills ? sortedLinks.find((candidate) => preferredBills.has(candidate)) : undefined) ??
+    sortedLinks[0];
+  const parsed = (camera ? links.length === 0 : sortedLinks.length === 0)
     ? billFromLabel(chamber, legislature, camera ? description : label)
     : undefined;
-  const bill =
-    matchingLinks.size === 1 && linked
-      ? { key: linked, basis: camera ? ('linked' as const) : ('agenda_item' as const) }
-      : parsed
-        ? { key: parsed, basis: 'parsed' as const }
-        : undefined;
+  const bill = linked
+    ? { key: linked, basis: linkBasis }
+    : parsed
+      ? { key: parsed, basis: 'parsed' as const }
+      : undefined;
+  const bills =
+    sortedLinks.length > 1
+      ? sortedLinks.map((phaseKey) => ({ key: phaseKey, basis: linkBasis }))
+      : undefined;
   const presidingUri = values.get(camera ? `${ocd}presiedutaDa` : `${osr}presidente`);
   const memberPosition =
     positions.length === 1 && positions[0] ? positionFromRow(chamber, positions[0]) : undefined;
@@ -164,6 +188,7 @@ function normalizeVote(
         : { description: camera ? cameraText(description) : description }),
       ...(outcome === undefined ? {} : { outcome }),
       ...(bill === undefined ? {} : { bill }),
+      ...(bills === undefined ? {} : { bills }),
       ...memberPosition,
     },
     ...(presidingUri === undefined ? {} : { presiding: parseMemberId(presidingUri) }),
@@ -262,6 +287,7 @@ export async function hydrateVotes(
   votes: readonly VoteKey[],
   member: MemberId | undefined,
   signal: AbortSignal,
+  preferredBills?: ReadonlySet<string>,
 ): Promise<HydratedVote[]> {
   const results: HydratedVote[] = [];
   const size = chamber === 'camera' ? 100 : 12;
@@ -287,7 +313,13 @@ export async function hydrateVotes(
       const record = values.get(vote.uri);
       if (!record) continue;
       results.push(
-        normalizeVote(vote, record, links.get(vote.uri) ?? [], ballots.get(vote.uri) ?? []),
+        normalizeVote(
+          vote,
+          record,
+          links.get(vote.uri) ?? [],
+          ballots.get(vote.uri) ?? [],
+          preferredBills,
+        ),
       );
     }
   }

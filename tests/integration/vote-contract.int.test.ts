@@ -534,4 +534,249 @@ describe('itparl_search_votes', () => {
     });
     expect(resultText(badCursor)).toMatch(/cursor/iu);
   });
+
+  it('returns multi-bill Senate votes with matched bill, numeric-first bills[], and single-bill omission', async () => {
+    const multiVote = `${senate}votazione/19-148-1`;
+    const singleVote = `${senate}votazione/19-148-2`;
+    const requests = installSparqlFixture((query, chamber) => {
+      expect(chamber).toBe('senato');
+      if (query.includes('AS ?orderDate')) {
+        expect(query).not.toContain('otherPhase');
+        if (query.includes('STR(?phase) IN ("S.615")')) {
+          expect(query).toContain('!BOUND(?phase)');
+          return [{ v: uri(multiVote), orderDate: literal('2024-01-23') }];
+        }
+        return [
+          { v: uri(multiVote), orderDate: literal('2024-01-23') },
+          { v: uri(singleVote), orderDate: literal('2024-01-22') },
+        ];
+      }
+      if (query.includes('COUNT(DISTINCT ?v)')) {
+        expect(query).not.toContain('otherPhase');
+        return [{ published: uri(`${osr}favorevole`), count: literal('1') }];
+      }
+      if (query.includes('SELECT DISTINCT ?v ?published'))
+        return [{ v: uri(multiVote), published: uri(`${osr}favorevole`) }];
+      if (query.includes('SELECT DISTINCT ?v ?label'))
+        return [multiVote, singleVote]
+          .filter((v) => query.includes(`<${v}>`))
+          .map((v) => ({
+            v: uri(v),
+            label: literal(v === multiVote ? 'Votazione finale.' : 'Disegno di legge n. 999.'),
+            esito: literal('approvato'),
+          }));
+      if (query.includes('SELECT DISTINCT ?v ?linked')) {
+        const rows = [];
+        if (query.includes(`<${multiVote}>`)) {
+          rows.push(
+            {
+              v: uri(multiVote),
+              linked: uri(`${senate}ddl/55934`),
+              phase: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#string',
+                value: 'S.273',
+              },
+              phaseTerm: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#integer',
+                value: '19',
+              },
+            },
+            {
+              v: uri(multiVote),
+              linked: uri(`${senate}ddl/55214`),
+              phase: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#string',
+                value: 'S.62',
+              },
+              phaseTerm: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#integer',
+                value: '19',
+              },
+            },
+            {
+              v: uri(multiVote),
+              linked: uri(`${senate}documento/45990`),
+              phaseTerm: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#integer',
+                value: '19',
+              },
+            },
+            {
+              v: uri(multiVote),
+              linked: uri(`${senate}ddl/56845`),
+              phase: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#string',
+                value: 'S.615',
+              },
+              phaseTerm: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#integer',
+                value: '19',
+              },
+            },
+          );
+        }
+        if (query.includes(`<${singleVote}>`)) {
+          rows.push({
+            v: uri(singleVote),
+            linked: uri(`${senate}ddl/55214`),
+            phase: literal('S.62'),
+            phaseTerm: literal('19'),
+          });
+        }
+        return rows;
+      }
+      throw Error(`Unexpected query ${query}`);
+    });
+    const orderedBills = [
+      { key: '19:S.62', basis: 'agenda_item' },
+      { key: '19:S.273', basis: 'agenda_item' },
+      { key: '19:S.615', basis: 'agenda_item' },
+    ];
+    const filtered = expectParity(
+      await runToolContract(searchVotesTool, {
+        chamber: 'senato',
+        bill_key: '19:S.615',
+        member_id: 'senato:4512',
+      }),
+    );
+    expect(filtered).toMatchObject({
+      items: [
+        {
+          key: 'senato:19-148-1',
+          bill: { key: '19:S.615', basis: 'agenda_item' },
+          bills: orderedBills,
+        },
+      ],
+      summary: expect.arrayContaining([{ position: 'for', count: 1 }]),
+    });
+    const unfiltered = expectParity(
+      await runToolContract(searchVotesTool, { chamber: 'senato', legislature: 19 }),
+    );
+    expect(unfiltered.items).toMatchObject([
+      {
+        key: 'senato:19-148-1',
+        bill: { key: '19:S.62', basis: 'agenda_item' },
+        bills: orderedBills,
+      },
+      {
+        key: 'senato:19-148-2',
+        bill: { key: '19:S.62', basis: 'agenda_item' },
+      },
+    ]);
+    expect(unfiltered.items).not.toHaveProperty('1.bills');
+    const detail = expectParity(
+      await runToolContract(getVoteTool, { key: 'senato:19-148-1', roster: 'none' }),
+    );
+    expect(detail).toMatchObject({
+      found: true,
+      bill: { key: '19:S.62', basis: 'agenda_item' },
+      bills: orderedBills,
+    });
+    expect(requests.some(({ query }) => query.includes('otherPhase'))).toBe(false);
+  });
+
+  it('orders multi-bill phases by leading number, chamber, suffix, and key, and removes Camera anotherLink guard', async () => {
+    const highFanout = `${senate}votazione/17-285-2`;
+    const cameraMulti = `${camera}votazione.rdf/vs19_755_001`;
+    const requests = installSparqlFixture((query, chamber) => {
+      if (chamber === 'senato') {
+        if (query.includes('SELECT DISTINCT ?v ?label'))
+          return [
+            {
+              v: uri(highFanout),
+              label: literal('Disegno di legge n. 9999.'),
+              esito: literal('approvato'),
+            },
+          ];
+        if (query.includes('SELECT DISTINCT ?v ?linked'))
+          return [
+            {
+              v: uri(highFanout),
+              linked: uri(`${senate}ddl/41922`),
+              phase: literal('S.1038'),
+              phaseTerm: literal('17'),
+            },
+            {
+              v: uri(highFanout),
+              linked: uri(`${senate}ddl/39313`),
+              phase: literal('S.12-bis'),
+              phaseTerm: literal('17'),
+            },
+            {
+              v: uri(highFanout),
+              linked: uri(`${senate}ddl/39312`),
+              phase: literal('S.12'),
+              phaseTerm: literal('17'),
+            },
+            {
+              v: uri(highFanout),
+              linked: uri(`${senate}ddl/39311`),
+              phase: literal('C.12'),
+              phaseTerm: literal('17'),
+            },
+            {
+              v: uri(highFanout),
+              linked: uri(`${senate}ddl/39307`),
+              phase: literal('S.7'),
+              phaseTerm: literal('17'),
+            },
+          ];
+      }
+      if (chamber === 'camera') {
+        if (query.includes('AS ?orderDate')) {
+          expect(query).not.toContain('anotherLink');
+          expect(query).toContain('!BOUND(?linked)');
+          return [{ v: uri(cameraMulti), orderDate: literal('20261102') }];
+        }
+        if (query.includes('SELECT DISTINCT ?v ?property'))
+          return [
+            {
+              v: uri(cameraMulti),
+              property: uri(`${dc}description`),
+              value: literal('DDL 9999'),
+            },
+          ];
+        if (query.includes('SELECT DISTINCT ?v ?linked'))
+          return [
+            { v: uri(cameraMulti), linked: uri(`${camera}attocamera.rdf/ac19_200`) },
+            { v: uri(cameraMulti), linked: uri(`${camera}attocamera.rdf/ac19_30`) },
+          ];
+      }
+      throw Error(`Unexpected query ${query}`);
+    });
+    const senateVoteDetail = expectParity(
+      await runToolContract(getVoteTool, { key: 'senato:17-285-2', roster: 'none' }),
+    );
+    expect(senateVoteDetail).toMatchObject({
+      bill: { key: '17:S.7', basis: 'agenda_item' },
+      bills: [
+        { key: '17:S.7', basis: 'agenda_item' },
+        { key: '17:C.12', basis: 'agenda_item' },
+        { key: '17:S.12', basis: 'agenda_item' },
+        { key: '17:S.12-bis', basis: 'agenda_item' },
+        { key: '17:S.1038', basis: 'agenda_item' },
+      ],
+    });
+    const cameraSearch = expectParity(
+      await runToolContract(searchVotesTool, { chamber: 'camera', bill_key: '19:C.200' }),
+    );
+    expect(cameraSearch.items).toMatchObject([
+      {
+        key: 'camera:vs19_755_001',
+        bill: { key: '19:C.200', basis: 'linked' },
+        bills: [
+          { key: '19:C.30', basis: 'linked' },
+          { key: '19:C.200', basis: 'linked' },
+        ],
+      },
+    ]);
+    expect(requests.some(({ query }) => query.includes('anotherLink'))).toBe(false);
+  });
 });

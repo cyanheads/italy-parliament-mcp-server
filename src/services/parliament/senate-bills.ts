@@ -43,6 +43,14 @@ const senateNature: Record<NonNullable<BillFilters['nature']>, string> = {
   costituzionale: 'costituzional',
 };
 
+const senateInitiative: Record<NonNullable<BillFilters['initiative']>, string> = {
+  government: 'Governativa',
+  parliamentary: 'Parlamentare',
+  regional: 'Regionale',
+  popular: 'Popolare',
+  cnel: 'CNEL',
+};
+
 const titleWords = (title: string) =>
   title
     .normalize('NFC')
@@ -129,7 +137,7 @@ export async function searchSenateBills(
       `?first osr:natura ?nature . FILTER(REGEX(STR(?nature), ${rdfLiteral(senateNature[nature])}, "i"))`,
     initiative &&
       `?first osr:iniziativa ?initiator . ?initiator osr:tipoIniziativa ?initiative .
-      FILTER(REGEX(STR(?initiative), "${initiative === 'government' ? 'govern' : 'parlament|deputat|senator'}", "i"))`,
+      FILTER(STR(?initiative) = ${rdfLiteral(senateInitiative[initiative])})`,
     status &&
       `${orderedPhase('?root', '?latest', 'Latest')} ?latest osr:statoDdl ?status .
       FILTER(STR(?status) = ${rdfLiteral(status)})

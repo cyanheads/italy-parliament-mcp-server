@@ -47,6 +47,14 @@ const cameraNature = {
   costituzionale: ['proposta_legge_costituzionale', 'disegno_legge_costituzionale'],
 } as const;
 
+const cameraInitiative: Record<NonNullable<BillFilters['initiative']>, string> = {
+  government: 'govern',
+  parliamentary: 'parlament',
+  regional: 'region',
+  popular: 'popolar',
+  cnel: 'cnel',
+};
+
 /** Camera only publishes ordinary and constitutional nature values, starting in legislature 16. */
 export function cameraBillNature(term: Legislature, nature: NonNullable<BillFilters['nature']>) {
   if (typeof term !== 'number' || term < 16)
@@ -154,7 +162,7 @@ export async function searchCameraBills(
         FILTER(!BOUND(?from) || LCASE(STR(?from)) = "senato") }
       FILTER(!REGEX(STR(?title), "^\\\\s*S[.]\\\\s*[0-9]", "i"))`,
     initiative &&
-      `?root ocd:iniziativa ?i . FILTER(REGEX(STR(?i), "${initiative === 'government' ? 'govern' : 'parlament'}", "i"))`,
+      `?root ocd:iniziativa ?i . FILTER(REGEX(STR(?i), ${rdfLiteral(cameraInitiative[initiative])}, "i"))`,
     status && `${latestState} FILTER(STR(?status) = ${rdfLiteral(status)})`,
     member && signaturePattern(member, term),
     `OPTIONAL { ?root dc:date ?published } BIND(${orderDate} AS ?date)`,

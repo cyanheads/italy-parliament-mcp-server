@@ -32,9 +32,9 @@ export const searchBillsInput = z
     date_from: dateFilter('Earliest first-phase presentation date, inclusive.'),
     date_to: dateFilter('Latest first-phase presentation date, inclusive.'),
     initiative: z
-      .enum(['government', 'parliamentary'])
+      .enum(['government', 'parliamentary', 'regional', 'popular', 'cnel'])
       .optional()
-      .describe('Government or parliamentary initiative.'),
+      .describe('Initiative category: government, parliamentary, regional, popular, or CNEL.'),
     member_id: optionalText('Signatory key or official member URI.'),
     ...pageInputShape,
   })

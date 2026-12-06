@@ -35,6 +35,13 @@ const positionCount = z
   })
   .describe('Count of distinct published votes or roster entries by normalized position.');
 
+const billLinkSchema = z.strictObject({
+  key: z.string().describe('Canonical bill phase key.'),
+  basis: z
+    .enum(['linked', 'agenda_item', 'parsed'])
+    .describe('Provenance of the vote-to-bill association.'),
+});
+
 export const voteRowSchema = z
   .strictObject({
     key: z.string().describe('Chamber-qualified vote identifier.'),
@@ -77,15 +84,17 @@ export const voteRowSchema = z
       .string()
       .optional()
       .describe('Normalized approval or rejection, or the published outcome.'),
-    bill: z
-      .strictObject({
-        key: z.string().describe('Canonical bill phase key.'),
-        basis: z
-          .enum(['linked', 'agenda_item', 'parsed'])
-          .describe('Provenance of the vote-to-bill association.'),
-      })
+    bill: billLinkSchema
       .optional()
-      .describe('Bill identified from a graph link or explicit vote text.'),
+      .describe(
+        'Matched bill phase when filtered by bill, or the lowest-numbered bill identified from a graph link or explicit vote text.',
+      ),
+    bills: z
+      .array(billLinkSchema.describe('Linked bill phase.'))
+      .optional()
+      .describe(
+        'All linked bill phases in bill-number order when a vote links more than one bill.',
+      ),
   })
   .describe('Published electronic vote.');
 

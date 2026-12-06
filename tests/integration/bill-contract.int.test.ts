@@ -425,6 +425,144 @@ describe('itparl_search_bills', () => {
       expectParity(await runToolContract(searchBillsTool, { legislature: 19, origin: 'senato' })),
     ).toMatchObject({ items: [{ phase_keys: ['19:S.427-731-888-891-B'] }] });
   });
+
+  it.each([
+    ['government', 'Governativa'],
+    ['parliamentary', 'Parlamentare'],
+    ['regional', 'Regionale'],
+    ['popular', 'Popolare'],
+    ['cnel', 'CNEL'],
+  ] as const)(
+    'filters Senate first phases by exact osr:tipoIniziativa for %s initiative',
+    async (initiative, published) => {
+      const root = `${senate}iterDdl/54122`;
+      const phase = `${senate}ddl/58677`;
+      const requests = installSparqlFixture((query, chamber) => {
+        expect(chamber).toBe('senato');
+        if (query.includes('AS ?date')) {
+          expect(query).toContain('?first osr:iniziativa ?initiator');
+          expect(query).toContain('?initiator osr:tipoIniziativa ?initiative');
+          expect(query).toContain(`STR(?initiative) = "${published}"`);
+          expect(query).not.toContain('OPTIONAL { ?first osr:iniziativa');
+          return [{ root: uri(root), date: literal('2024-11-08') }];
+        }
+        if (query.includes('?orderRead ?key ?title')) {
+          return [
+            {
+              root: uri(root),
+              phase: uri(phase),
+              orderRead: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#integer',
+                value: '1',
+              },
+              key: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#string',
+                value: 'C.2136',
+              },
+              title: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#string',
+                value:
+                  "Modifiche alla legge 26 giugno 2024, n. 86, recante disposizioni per l'attuazione dell'autonomia differenziata delle Regioni a statuto ordinario ai sensi dell'articolo 116, terzo comma, della Costituzione",
+              },
+              initiative: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#string',
+                value: 'Regione Campania',
+              },
+              status: {
+                type: 'typed-literal',
+                datatype: 'http://www.w3.org/2001/XMLSchema#string',
+                value: 'assegnato (no esame)',
+              },
+            },
+          ];
+        }
+        throw Error(`Unexpected query ${query}`);
+      });
+      const result = expectParity(
+        await runToolContract(searchBillsTool, {
+          legislature: 19,
+          initiative,
+          status: 'assegnato (no esame)',
+        }),
+      );
+      expect(result).toMatchObject({
+        items: [
+          {
+            iter_id: root,
+            phase_keys: ['19:C.2136'],
+            initiative: 'Regione Campania',
+            status: 'assegnato (no esame)',
+          },
+        ],
+        notices: [],
+      });
+      expect(
+        requests.some(({ query }) => query.includes('STR(?status) = "assegnato (no esame)"')),
+      ).toBe(true);
+    },
+  );
+
+  it.each([
+    ['government', 'govern', 'Mista (Governo, Parlamentare, Regioni)', 2131],
+    ['parliamentary', 'parlament', 'Mista (Governo, Parlamentare)', 2132],
+    ['regional', 'region', 'Regioni', 2136],
+    ['popular', 'popolar', 'Popolare', 2137],
+    ['cnel', 'cnel', 'CNEL', 2138],
+  ] as const)(
+    'filters Camera acts on ocd:iniziativa for %s in historical terms and Senate-outage fallback without a coverage gap notice',
+    async (initiative, pattern, published, billNumber) => {
+      const act12 = `${camera}attocamera.rdf/ac12_${billNumber}`;
+      const act19 = `${camera}attocamera.rdf/ac19_${billNumber}`;
+      const requests = installSparqlFixture((query, chamber) => {
+        if (chamber === 'senato') return new Response(null, { status: 503 });
+        if (query.includes('SELECT DISTINCT ?root ?date')) {
+          expect(query).toContain('?root ocd:iniziativa ?i');
+          expect(query).toContain(`FILTER(REGEX(STR(?i), "${pattern}", "i"))`);
+          const isFallback = query.includes('repubblica_19');
+          return [
+            {
+              root: uri(isFallback ? act19 : act12),
+              date: literal(isFallback ? '2024-11-08' : '1995-05-01'),
+            },
+          ];
+        }
+        if (query.includes('SELECT DISTINCT ?root ?title')) {
+          const isFallback = query.includes(act19);
+          return [
+            {
+              root: uri(isFallback ? act19 : act12),
+              title: literal(
+                ' CONSIGLIO REGIONALE DELLA CAMPANIA: &quot;Modifiche alla legge 26 giugno 2024, n. 86&quot; (2136) ',
+              ),
+              published: literal(isFallback ? '20241108' : '19950501'),
+              initiative: literal(published),
+            },
+          ];
+        }
+        throw Error(`Unexpected query ${query}`);
+      });
+      const historical = expectParity(
+        await runToolContract(searchBillsTool, { legislature: 12, initiative }),
+      );
+      expect(historical).toMatchObject({
+        items: [{ phase_keys: [`12:C.${billNumber}`], initiative: published }],
+        notices: [{ code: 'legislature_coverage' }],
+      });
+      const fallback = expectParity(
+        await runToolContract(searchBillsTool, { legislature: 19, initiative }),
+      );
+      expect(fallback).toMatchObject({
+        items: [{ phase_keys: [`19:C.${billNumber}`], initiative: published }],
+        sources: [{ chamber: 'camera' }],
+        notices: [expect.objectContaining({ code: 'partial_source_coverage', chamber: 'senato' })],
+      });
+      expect(requests.some(({ chamber }) => chamber === 'camera')).toBe(true);
+    },
+  );
 });
 
 describe('historical Camera proposal identifiers', () => {
@@ -1020,5 +1158,78 @@ describe('itparl_get_bill', () => {
     });
     expect(resultText(failed)).toContain('senato SPARQL endpoint is unavailable');
     expect(resultText(failed)).toContain('Retry when');
+  });
+
+  it('includes multi-bill Senate votes in key_votes and all_votes with bill matched to the bill iter', async () => {
+    const iter615 = `${senate}iterDdl/56845`;
+    const ddl615 = `${senate}ddl/56845`;
+    const vote148 = `${senate}votazione/19-148-1`;
+    installSparqlFixture((query, chamber) => {
+      if (chamber === 'camera') return [];
+      if (query.includes('SELECT DISTINCT ?root ?term'))
+        return [{ root: uri(iter615), term: literal('19') }];
+      if (query.includes('?orderRead ?key ?title'))
+        return [
+          {
+            root: uri(iter615),
+            phase: uri(ddl615),
+            orderRead: literal('1'),
+            key: literal('S.615'),
+            title: literal('Disposizioni in materia di sicurezza'),
+          },
+        ];
+      if (query.includes('AS ?orderDate')) {
+        expect(query).not.toContain('otherPhase');
+        return [{ v: uri(vote148), orderDate: literal('2024-01-23') }];
+      }
+      if (query.includes('SELECT DISTINCT ?v ?label'))
+        return [
+          {
+            v: uri(vote148),
+            label: literal('Votazione finale.'),
+            esito: literal('approvato'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?v ?linked'))
+        return [
+          {
+            v: uri(vote148),
+            linked: uri(`${senate}ddl/55934`),
+            phase: literal('S.273'),
+            phaseTerm: literal('19'),
+          },
+          {
+            v: uri(vote148),
+            linked: uri(`${senate}ddl/55214`),
+            phase: literal('S.62'),
+            phaseTerm: literal('19'),
+          },
+          { v: uri(vote148), linked: uri(`${senate}documento/45990`), phaseTerm: literal('19') },
+          {
+            v: uri(vote148),
+            linked: uri(ddl615),
+            phase: literal('S.615'),
+            phaseTerm: literal('19'),
+          },
+        ];
+      return [];
+    });
+    const result = expectParity(
+      await runToolContract(getBillTool, { key: '19:S.615', include: ['all_votes'] }),
+    );
+    const expectedVote = {
+      key: 'senato:19-148-1',
+      bill: { key: '19:S.615', basis: 'agenda_item' },
+      bills: [
+        { key: '19:S.62', basis: 'agenda_item' },
+        { key: '19:S.273', basis: 'agenda_item' },
+        { key: '19:S.615', basis: 'agenda_item' },
+      ],
+    };
+    expect(result).toMatchObject({
+      found: true,
+      key_votes: [expectedVote],
+      all_votes: { items: [expectedVote] },
+    });
   });
 });

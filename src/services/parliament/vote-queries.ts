@@ -135,9 +135,8 @@ function senateBillFilter(phases: readonly BillPhase[], term: number) {
     ? ` || (!BOUND(?phase) && REGEX(STR(?billLabel), ${rdfLiteral(title)}, "i") && !REGEX(STR(?billLabel), ${rdfLiteral(`${title}(.*${referenceBoundary})?${anotherBill}`)}, "i"))`
     : '';
   return `OPTIONAL { ?v osr:oggetto ?agenda . ?agenda osr:relativoA ?bill . ?bill osr:fase ?phase; osr:legislatura ${term} }
-    OPTIONAL { ?v osr:oggetto ?otherAgenda . ?otherAgenda osr:relativoA ?otherBill . ?otherBill osr:fase ?otherPhase; osr:legislatura ${term} FILTER(STR(?otherPhase) != STR(?phase)) }
     ${numbers.length ? 'OPTIONAL { ?v rdfs:label ?billLabel }' : ''}
-    FILTER((STR(?phase) IN (${keys.join(', ')}) && !BOUND(?otherPhase))${fallback})`;
+    FILTER(STR(?phase) IN (${keys.join(', ')})${fallback})`;
 }
 
 const labelBill = {
@@ -196,8 +195,7 @@ function filterBill(chamber: Chamber, phases: readonly BillPhase[], term: number
     ? ` || (!BOUND(?linked) && REGEX(STR(?billLabel), ${rdfLiteral(match)}, "i") && !REGEX(STR(?billLabel), ${rdfLiteral(ambiguous)}, "i"))`
     : '';
   return `OPTIONAL { ${billLink.camera} } OPTIONAL { ?v dc:description ?billLabel }
-    OPTIONAL { ?v ocd:rif_attoCamera ?anotherLink . FILTER(?anotherLink != ?linked) }
-    FILTER(${choices.length ? `(BOUND(?linked) && !BOUND(?anotherLink) && (${choices.join(' || ')}))` : 'false'}${fallback})`;
+    FILTER(${choices.length ? `(BOUND(?linked) && (${choices.join(' || ')}))` : 'false'}${fallback})`;
 }
 
 /** Generate vote/member joins shared by root paging, counts and rosters. */
