@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/italy-parliament-mcp-server",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "mcpName": "io.github.cyanheads/italy-parliament-mcp-server",
   "description": "Trace bills through both chambers of Italy’s Parliament, read roll calls, and search members, questions, and debates via MCP. STDIO or Streamable HTTP.",
   "type": "module",

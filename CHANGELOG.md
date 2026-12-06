@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.2](changelog/0.2.x/0.2.2.md) — 2026-12-05
+
+Expand bill initiative filtering to all five constitutional categories and return votes linked to multiple bills.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-12-03
 
 Trace enacted laws and search across both chambers with corrected dates, joins, and filters.
