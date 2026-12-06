@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { BillIdentity } from './bill-index.js';
 import type { DebateInput } from './debate-schema.js';
 import {
+  cameraBillUriVariants,
   cameraDeputyPrefix,
   cameraLegislatureUri,
   isoDate,
@@ -13,12 +14,20 @@ import {
   parseBillKey,
 } from './identifiers.js';
 import { legislatures } from './reference-data.js';
-import { type Chamber, type RdfTerm, select } from './sparql-client.js';
+import {
+  batchSenateQuery,
+  type Chamber,
+  type RdfTerm,
+  select,
+  senateGetUrlLength,
+  senateGetUrlMaxBytes,
+} from './sparql-client.js';
 import { rdfLiteral, searchTerms } from './sparql-literal.js';
 
 const ocd = 'http://dati.camera.it/ocd/';
 const osr = 'http://dati.senato.it/';
 const graph = `FROM <${ocd}>`;
+const senateRootPrefixes = `PREFIX osr:<${osr}osr/>`;
 const senatePrefixes = `PREFIX osr:<${osr}osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>`;
 const prefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<${osr}osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>`;
 const rootPrefixes = { camera: `${ocd}discussione.rdf/`, senato: `${osr}intervento/` };
@@ -55,18 +64,24 @@ export function debateRecordKey(chamber: Chamber, uri: string, prefix: string) {
   return `${chamber}:${token(chamber, uri, prefix)}`;
 }
 
-function billFilter(chamber: Chamber, bill?: BillIdentity) {
+function billFilter(chamber: Chamber, bill?: BillIdentity, senateUris?: readonly string[]) {
   if (!bill) return '';
   const phases = bill.phases.filter((phase) => phase.chamber === chamber);
   if (!phases.length) return 'FILTER(false)';
   if (chamber === 'camera') {
-    const ids = phases.flatMap(({ key }) => {
-      const uri = parseBillKey(key).uri;
-      return uri ? [`<${uri}>`] : [];
-    });
+    const ids = [
+      ...new Set(
+        phases.flatMap(({ key }) => {
+          const uri = parseBillKey(key).uri;
+          return uri ? cameraBillUriVariants(uri).map((variant) => `<${variant}>`) : [];
+        }),
+      ),
+    ];
     return `?debate ocd:rif_attoCamera ?selectedBill . FILTER(?selectedBill IN (${ids.join(', ')}))`;
   }
-  const ids = phases.map(({ uri }) => `<${osr}ddl/${token('senato', uri, `${osr}ddl/`)}>`);
+  const ids = (senateUris ?? phases.map(({ uri }) => uri)).map(
+    (uri) => `<${osr}ddl/${token('senato', uri, `${osr}ddl/`)}>`,
+  );
   return `?root osr:oggetto ?billAgenda . ?billAgenda osr:relativoA ?selectedBill . FILTER(?selectedBill IN (${ids.join(', ')}))`;
 }
 
@@ -124,21 +139,20 @@ function cameraDatePattern(input: DebateInput, after: DebateAfter | undefined, l
   return clauses.join(' ');
 }
 
-/** Read one extra root per source for continuation, without expanding speakers or documents. */
-export async function selectDebateRoots(
+function buildDebateRootsQuery(
   chamber: Chamber,
   input: DebateInput,
   filters: { term?: Legislature; speaker?: MemberId; sitting?: string; bill?: BillIdentity },
   after: DebateAfter | undefined,
   limit: number,
-  signal: AbortSignal,
-): Promise<DebateRoot[]> {
+  senateUris?: readonly string[],
+) {
   const camera = chamber === 'camera';
   const clauses = [
     camera
       ? cameraPattern(input, filters.term, filters.speaker, filters.sitting)
       : senatePattern(filters.term, filters.speaker),
-    billFilter(chamber, filters.bill),
+    billFilter(chamber, filters.bill, senateUris),
   ];
   const last = after ? rdfLiteral(rootPrefixes[chamber] + after.key.slice(chamber.length + 1)) : '';
   const day = camera ? cameraDateNumber : 'COALESCE(STR(?day), "")';
@@ -153,11 +167,12 @@ export async function selectDebateRoots(
       clauses.push(`FILTER(${day} < ${date} || (${day} = ${date} && STR(?root) < ${last}))`);
     }
   }
-  const { rows } = await select(
-    chamber,
-    `${prefixes} SELECT DISTINCT ?root ?term ?sitting ?day ${camera ? graph : ''} WHERE { ${clauses.join(' ')} } ORDER BY DESC(${day}) DESC(STR(?root)) LIMIT ${limit}`,
-    signal,
-  );
+  const queryPrefixes = camera ? prefixes : senateRootPrefixes;
+  return `${queryPrefixes} SELECT DISTINCT ?root ?term ?sitting ?day ${camera ? graph : ''} WHERE { ${clauses.filter(Boolean).join(' ')} } ORDER BY DESC(${day}) DESC(STR(?root)) LIMIT ${limit}`;
+}
+
+function parseDebateRoots(chamber: Chamber, rows: DebateBinding[]): DebateRoot[] {
+  const camera = chamber === 'camera';
   return rows.map((row) => {
     const id = row.root?.value;
     const sitting = row.sitting?.value;
@@ -179,26 +194,53 @@ export async function selectDebateRoots(
   });
 }
 
+/** Order debate roots by sitting date descending, then chamber-qualified key descending. */
+export function compareDebates(left: DebateRoot, right: DebateRoot): number {
+  const { date, key } = left.position;
+  const other = right.position;
+  if (date !== other.date) return date > other.date ? -1 : 1;
+  return key === other.key ? 0 : key > other.key ? -1 : 1;
+}
+
+/** Read one extra root per source for continuation, without expanding speakers or documents. */
+export async function selectDebateRoots(
+  chamber: Chamber,
+  input: DebateInput,
+  filters: { term?: Legislature; speaker?: MemberId; sitting?: string; bill?: BillIdentity },
+  after: DebateAfter | undefined,
+  limit: number,
+  signal: AbortSignal,
+): Promise<DebateRoot[]> {
+  const single = buildDebateRootsQuery(chamber, input, filters, after, limit);
+  const senateBillUris =
+    chamber === 'senato' && filters.bill
+      ? filters.bill.phases.filter((phase) => phase.chamber === 'senato').map(({ uri }) => uri)
+      : [];
+  if (senateBillUris.length > 1 && senateGetUrlLength(single) > senateGetUrlMaxBytes) {
+    const batches = batchSenateQuery(senateBillUris, (uris) =>
+      buildDebateRootsQuery(chamber, input, filters, after, limit, uris),
+    );
+    const results = await Promise.all(batches.map(({ query }) => select(chamber, query, signal)));
+    const deduped = new Map<string, DebateRoot>();
+    for (const { rows } of results) {
+      for (const root of parseDebateRoots(chamber, rows)) deduped.set(root.id, root);
+    }
+    return [...deduped.values()].sort(compareDebates).slice(0, limit);
+  }
+  const { rows } = await select(chamber, single, signal);
+  return parseDebateRoots(chamber, rows);
+}
+
+/** Build the Senate debate-detail query for a root batch so callers can bound GET URL length. */
+export function buildSenateDebateDetailsQuery(roots: readonly DebateRoot[]) {
+  const ids = roots.map(({ id }) => `<${id}>`).join(', ');
+  return `${senatePrefixes} SELECT DISTINCT ?root ?number ?senator ?name ?agenda ?agendaTitle ?phase ?phaseTerm WHERE { FILTER(?root IN (${ids})) ?root osr:seduta ?sitting . ?senator osr:interviene ?root . OPTIONAL { ?sitting osr:numeroSeduta ?number } OPTIONAL { ?senator rdfs:label ?name } OPTIONAL { ?root osr:oggetto ?agenda . OPTIONAL { ?agenda rdfs:label ?agendaTitle } OPTIONAL { ?agenda osr:relativoA ?ddl . ?ddl osr:fase ?phase ; osr:legislatura ?phaseTerm } } }`;
+}
+
 /** Read statements for emitted roots only. Senate GET batches stay within the URL budget. */
 export function debateDetails(chamber: Chamber, roots: DebateRoot[], signal: AbortSignal) {
+  if (chamber === 'senato') return select(chamber, buildSenateDebateDetailsQuery(roots), signal);
   const ids = roots.map(({ id }) => `<${id}>`).join(', ');
-  if (chamber === 'senato')
-    return select(
-      chamber,
-      `${senatePrefixes}
-    SELECT DISTINCT ?root ?number ?senator ?name ?agenda ?agendaTitle ?phase ?phaseTerm WHERE {
-      FILTER(?root IN (${ids}))
-      ?root osr:seduta ?sitting . ?senator osr:interviene ?root .
-      OPTIONAL { ?sitting osr:numeroSeduta ?number }
-      OPTIONAL { ?senator rdfs:label ?name }
-      OPTIONAL {
-        ?root osr:oggetto ?agenda .
-        OPTIONAL { ?agenda rdfs:label ?agendaTitle }
-        OPTIONAL { ?agenda osr:relativoA ?ddl . ?ddl osr:fase ?phase ; osr:legislatura ?phaseTerm }
-      }
-    }`,
-      signal,
-    );
   return select(
     chamber,
     `${prefixes} SELECT DISTINCT ?root ?kind ?value ${graph} WHERE {

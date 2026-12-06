@@ -4,8 +4,8 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
 import { lookupBill } from './bill-index.js';
 import {
+  compareDebates,
   type DebateAfter,
-  type DebateRoot,
   debateAfter,
   invalidDebateData,
   selectDebateRoots,
@@ -82,13 +82,6 @@ function coverage(input: DebateInput, term?: Legislature): Notice[] {
       reference_topic: 'legislatures',
     });
   return notices;
-}
-
-function compareDebates(left: DebateRoot, right: DebateRoot) {
-  const { date, key } = left.position;
-  const other = right.position;
-  if (date !== other.date) return date > other.date ? -1 : 1;
-  return key === other.key ? 0 : key > other.key ? -1 : 1;
 }
 
 /** Search the published debate records and preserve first-page contributors on continuation. */
@@ -206,6 +199,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
     compareDebates,
     limit_applied,
   );
+  const preferredBills = bill ? new Set(bill.phases.map(({ key }) => key)) : undefined;
   const records = await readChambers(
     roots.completed.map(({ chamber }) => chamber),
     allowPartial && roots.completed.length > 1,
@@ -215,6 +209,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
         chamber,
         merged.items.filter((root) => root.chamber === chamber),
         signal,
+        preferredBills,
       ),
   );
   const active = records.completed.map(({ chamber }) => chamber);
@@ -231,7 +226,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
       const missing = merged.items.filter(
         (root) => root.chamber === chamber && !hydrated.has(root.id),
       );
-      for (const [id, value] of await hydrateDebates(chamber, missing, signal))
+      for (const [id, value] of await hydrateDebates(chamber, missing, signal, preferredBills))
         hydrated.set(id, value);
     }
   }

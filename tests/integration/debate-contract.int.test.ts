@@ -2,6 +2,7 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { searchDebatesTool } from '@/mcp-server/tools/definitions/search-debates.tool.js';
+import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
 import {
   camera,
   continuation,
@@ -579,4 +580,436 @@ it('continues from dated Camera discussions through the undated tail', async () 
     expect(page).not.toHaveProperty('items.0.sitting.date');
   }
   expect(page.next_cursor).toBeNull();
+});
+
+it('retains multi-bill linkage on Camera and Senate debates with matched bill_key, ordered bill_keys, and single-bill omission', async () => {
+  const iter = `${senate}iterDdl/56845`;
+  const ddl615 = `${senate}ddl/56845`;
+  const senateMulti = `${senate}intervento/int_prim-25681-72976-7`;
+  const senateSingle = `${senate}intervento/int_prim-25681-72976-6`;
+  const senateZero = `${senate}intervento/int_prim-25681-72976-5`;
+  const camMulti = `${camera}discussione.rdf/disIdDib163753_19`;
+  const camSingle = `${camera}discussione.rdf/disIdDib163752_19`;
+  installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') {
+      expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+      if (query.includes('?stepMatched')) return [{ root: uri(iter), term: literal('19') }];
+      if (query.includes('?orderRead ?key ?title'))
+        return [
+          {
+            root: uri(iter),
+            phase: uri(ddl615),
+            orderRead: literal('1'),
+            key: literal('S.615'),
+            title: literal('Autonomia differenziata'),
+          },
+          {
+            root: uri(iter),
+            phase: uri(`${senate}ddl/57000`),
+            orderRead: literal('2'),
+            key: literal('C.1275'),
+            title: literal('Autonomia differenziata'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?root ?term')) {
+        const roots = query.includes(ddl615)
+          ? [senateMulti]
+          : [senateMulti, senateSingle, senateZero];
+        return roots.map((id, index) => ({
+          root: uri(id),
+          sitting: uri(`${senate}sedutacommissione/25681`),
+          term: literal('19'),
+          day: literal(`2024-01-2${3 - index}`),
+        }));
+      }
+      if (query.includes('SELECT DISTINCT ?root ?number')) {
+        const rows = [];
+        if (query.includes(`<${senateMulti}>`)) {
+          rows.push(
+            {
+              root: uri(senateMulti),
+              senator: uri(`${senate}senatore/22966`),
+              name: literal('Mariastella Gelmini'),
+              agenda: uri(`${senate}oggettotrattazione/1382519`),
+              phase: literal('S.273'),
+              phaseTerm: literal('19'),
+            },
+            {
+              root: uri(senateMulti),
+              senator: uri(`${senate}senatore/22966`),
+              name: literal('Mariastella Gelmini'),
+              agenda: uri(`${senate}oggettotrattazione/1382519`),
+              phase: literal('S.62'),
+              phaseTerm: literal('19'),
+            },
+            {
+              root: uri(senateMulti),
+              senator: uri(`${senate}senatore/22966`),
+              name: literal('Mariastella Gelmini'),
+              agenda: uri(`${senate}oggettotrattazione/1382519`),
+              phase: literal('DOC IV'),
+              phaseTerm: literal('19'),
+            },
+            {
+              root: uri(senateMulti),
+              senator: uri(`${senate}senatore/22966`),
+              name: literal('Mariastella Gelmini'),
+              agenda: uri(`${senate}oggettotrattazione/1382519`),
+              phase: literal('S.999'),
+              phaseTerm: literal('18'),
+            },
+            {
+              root: uri(senateMulti),
+              senator: uri(`${senate}senatore/22966`),
+              name: literal('Mariastella Gelmini'),
+              agenda: uri(`${senate}oggettotrattazione/1382519`),
+              phase: literal('S.615'),
+              phaseTerm: literal('19'),
+            },
+          );
+        }
+        if (query.includes(`<${senateSingle}>`)) {
+          rows.push(
+            {
+              root: uri(senateSingle),
+              senator: uri(`${senate}senatore/22966`),
+              name: literal('Mariastella Gelmini'),
+              agenda: uri(`${senate}oggettotrattazione/1382518`),
+              phase: literal('S.62'),
+              phaseTerm: literal('19'),
+            },
+            {
+              root: uri(senateSingle),
+              senator: uri(`${senate}senatore/22966`),
+              name: literal('Mariastella Gelmini'),
+              agenda: uri(`${senate}oggettotrattazione/1382518`),
+              phase: literal('NON-A-PHASE'),
+              phaseTerm: literal('19'),
+            },
+          );
+        }
+        if (query.includes(`<${senateZero}>`)) {
+          rows.push({
+            root: uri(senateZero),
+            senator: uri(`${senate}senatore/22966`),
+            name: literal('Mariastella Gelmini'),
+          });
+        }
+        return rows;
+      }
+    } else {
+      if (query.includes('SELECT DISTINCT ?root ?term')) {
+        const roots = query.includes('ac19_1275') ? [camMulti] : [camMulti, camSingle];
+        return roots.map((id, index) => ({
+          root: uri(id),
+          sitting: uri(`${camera}seduta.rdf/s19_200`),
+          term: uri(`${camera}legislatura.rdf/repubblica_19`),
+          day: literal(`2024012${2 - index}`),
+        }));
+      }
+      if (query.includes('SELECT DISTINCT ?root ?kind')) {
+        const rows = [];
+        if (query.includes(`<${camMulti}>`)) {
+          rows.push(
+            { root: uri(camMulti), kind: literal('title'), value: literal('Esame abbinato') },
+            {
+              root: uri(camMulti),
+              kind: literal('bill'),
+              value: uri(`${camera}attocamera.rdf/ac19_1275`),
+            },
+            {
+              root: uri(camMulti),
+              kind: literal('bill'),
+              value: uri(`${camera}attocamera.rdf/ac19_432`),
+            },
+            {
+              root: uri(camMulti),
+              kind: literal('bill'),
+              value: uri(`${camera}attocamera.rdf/ac18_10`),
+            },
+          );
+        }
+        if (query.includes(`<${camSingle}>`)) {
+          rows.push(
+            { root: uri(camSingle), kind: literal('title'), value: literal('Esame singolo') },
+            {
+              root: uri(camSingle),
+              kind: literal('bill'),
+              value: uri(`${camera}attocamera.rdf/ac19_432`),
+            },
+          );
+        }
+        return rows;
+      }
+      if (query.includes('SELECT DISTINCT ?root ?intervention ?deputy')) return [];
+    }
+    throw new Error(`Unexpected debate request ${query}`);
+  });
+
+  // Filtered by 19:S.615: Senate picks 19:S.615, Camera picks 19:C.1275 from the same iter.
+  const filtered = expectParity(
+    await runToolContract(searchDebatesTool, { legislature: 19, bill_key: '19:S.615' }),
+  );
+  expect(filtered.items).toMatchObject([
+    {
+      key: 'senato:int_prim-25681-72976-7',
+      bill_key: '19:S.615',
+      bill_keys: ['19:S.62', '19:S.273', '19:S.615'],
+    },
+    {
+      key: 'camera:disIdDib163753_19',
+      bill_key: '19:C.1275',
+      bill_keys: ['19:C.432', '19:C.1275'],
+    },
+  ]);
+
+  // Unfiltered Senate: lowest-numbered bill_key, single-bill omits bill_keys, zero-bill omits both.
+  const senateUnfiltered = expectParity(
+    await runToolContract(searchDebatesTool, {
+      chamber: 'senato',
+      legislature: 19,
+      date_from: '2024-01-01',
+      date_to: '2024-01-31',
+    }),
+  );
+  expect(senateUnfiltered.items).toMatchObject([
+    {
+      key: 'senato:int_prim-25681-72976-7',
+      bill_key: '19:S.62',
+      bill_keys: ['19:S.62', '19:S.273', '19:S.615'],
+    },
+    {
+      key: 'senato:int_prim-25681-72976-6',
+      bill_key: '19:S.62',
+    },
+    {
+      key: 'senato:int_prim-25681-72976-5',
+    },
+  ]);
+  expect(senateUnfiltered.items).not.toHaveProperty('1.bill_keys');
+  expect(senateUnfiltered.items).not.toHaveProperty('2.bill_key');
+  expect(senateUnfiltered.items).not.toHaveProperty('2.bill_keys');
+
+  // Unfiltered Camera: lowest-numbered bill_key (19:C.432), single-bill omits bill_keys.
+  const cameraUnfiltered = expectParity(
+    await runToolContract(searchDebatesTool, {
+      chamber: 'camera',
+      legislature: 19,
+      date_from: '2024-01-01',
+      date_to: '2024-01-31',
+    }),
+  );
+  expect(cameraUnfiltered.items).toMatchObject([
+    {
+      key: 'camera:disIdDib163753_19',
+      bill_key: '19:C.432',
+      bill_keys: ['19:C.432', '19:C.1275'],
+    },
+    {
+      key: 'camera:disIdDib163752_19',
+      bill_key: '19:C.432',
+    },
+  ]);
+  expect(cameraUnfiltered.items).not.toHaveProperty('1.bill_keys');
+});
+
+it('preserves preferredBills during partial-coverage backfill and matches Camera suffixed bill URI variants', async () => {
+  const iter = `${senate}iterDdl/59100`;
+  const camFirst = `${camera}discussione.rdf/dis19_200`;
+  const camBackfill = `${camera}discussione.rdf/dis19_199`;
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') {
+      expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+      if (query.includes('?stepMatched')) return [{ root: uri(iter), term: literal('19') }];
+      if (query.includes('?orderRead ?key ?title'))
+        return [
+          {
+            root: uri(iter),
+            phase: uri(`${senate}ddl/61001`),
+            orderRead: literal('1'),
+            key: literal('S.900'),
+            title: literal('Riforma'),
+          },
+          {
+            root: uri(iter),
+            phase: uri(`${senate}ddl/61002`),
+            orderRead: literal('2'),
+            key: literal('C.1917-B'),
+            title: literal('Riforma'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?root ?term'))
+        return [
+          {
+            root: uri(`${senate}intervento/int_aula-19-500-1`),
+            sitting: uri(`${senate}sedutaassemblea/500`),
+            term: literal('19'),
+            day: literal('2025-07-02'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?root ?number'))
+        return new Response('Upstream offline', { status: 503 });
+    } else {
+      if (query.includes('SELECT DISTINCT ?root ?term')) {
+        expect(query).toContain(`${camera}attocamera.rdf/ac19_1917-b`);
+        expect(query).toContain(`${camera}attocamera.rdf/ac19_1917-B`);
+        return [
+          {
+            root: uri(camFirst),
+            sitting: uri(`${camera}seduta.rdf/s19_500`),
+            term: uri(`${camera}legislatura.rdf/repubblica_19`),
+            day: literal('20250701'),
+          },
+          {
+            root: uri(camBackfill),
+            sitting: uri(`${camera}seduta.rdf/s19_499`),
+            term: uri(`${camera}legislatura.rdf/repubblica_19`),
+            day: literal('20250630'),
+          },
+        ];
+      }
+      if (query.includes('SELECT DISTINCT ?root ?kind')) {
+        return [camFirst, camBackfill]
+          .filter((id) => query.includes(`<${id}>`))
+          .flatMap((id) => [
+            { root: uri(id), kind: literal('title'), value: literal('Discussione abbinata') },
+            {
+              root: uri(id),
+              kind: literal('bill'),
+              value: uri(`${camera}attocamera.rdf/ac19_100`),
+            },
+            {
+              root: uri(id),
+              kind: literal('bill'),
+              value: uri(`${camera}attocamera.rdf/ac19_1917-B`),
+            },
+          ]);
+      }
+      if (query.includes('SELECT DISTINCT ?root ?intervention ?deputy')) return [];
+    }
+    throw new Error(`Unexpected debate request ${query}`);
+  });
+  // Limit 2: initial merge takes [senate, camFirst]; Senate hydration fails -> backfill hydrates camBackfill.
+  const result = expectParity(
+    await runToolContract(searchDebatesTool, { bill_key: '19:C.1917-B', limit: 2 }),
+  );
+  expect(result.items).toMatchObject([
+    {
+      key: 'camera:dis19_200',
+      bill_key: '19:C.1917-b',
+      bill_keys: ['19:C.100', '19:C.1917-b'],
+    },
+    {
+      key: 'camera:dis19_199',
+      bill_key: '19:C.1917-b',
+      bill_keys: ['19:C.100', '19:C.1917-b'],
+    },
+  ]);
+  expect(
+    requests
+      .filter(({ chamber }) => chamber === 'senato')
+      .every(({ query }) => senateGetUrlLength(query) <= senateGetUrlMaxBytes),
+  ).toBe(true);
+});
+
+it('batches long Senate intervention IDs within the 1,900-byte GET URL budget', async () => {
+  const longIds = Array.from(
+    { length: 12 },
+    (_, index) => `int_commissione_riunite_straordinaria_193103_481_${999000 - index}`,
+  );
+  const intervention = (id: string) => `${senate}intervento/${id}`;
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+    if (query.includes('SELECT DISTINCT ?root ?term')) {
+      return longIds.map((id) => ({
+        root: uri(intervention(id)),
+        sitting: uri(`${senate}sedutaassemblea/19-481`),
+        term: literal('19'),
+        day: literal('2026-09-09'),
+      }));
+    }
+    return longIds
+      .filter((id) => query.includes(`<${intervention(id)}>`))
+      .map((id) => ({
+        root: uri(intervention(id)),
+        number: literal('481'),
+        senator: uri(`${senate}senatore/4512`),
+        name: literal('Ada Rossi'),
+      }));
+  });
+  const result = expectParity(
+    await runToolContract(searchDebatesTool, { chamber: 'senato', legislature: 19, limit: 12 }),
+  );
+  expect(result.items).toHaveLength(12);
+  const detailCalls = requests.filter(({ query }) =>
+    query.includes('SELECT DISTINCT ?root ?number'),
+  );
+  expect(detailCalls.length).toBeGreaterThanOrEqual(2);
+});
+
+it('batches multi-phase Senate debate root queries within the 1,900-byte GET URL budget', async () => {
+  const iter = `${senate}iterDdl/70000`;
+  const ddlPhases = Array.from({ length: 35 }, (_, index) => ({
+    uri: `${senate}ddl/${70001 + index}`,
+    key: `S.${1000 + index}`,
+  }));
+  const firstInt = `${senate}intervento/int_aula-19-900-2`;
+  const secondInt = `${senate}intervento/int_aula-19-900-1`;
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+    if (query.includes('?stepMatched')) return [{ root: uri(iter), term: literal('19') }];
+    if (query.includes('?orderRead ?key ?title'))
+      return ddlPhases.map((phase, index) => ({
+        root: uri(iter),
+        phase: uri(phase.uri),
+        orderRead: literal(String(index + 1)),
+        key: literal(phase.key),
+        title: literal('Disegno di legge lungo'),
+      }));
+    if (query.includes('SELECT DISTINCT ?root ?term')) {
+      const rows = [];
+      if (query.includes(`<${ddlPhases[0]?.uri}>`))
+        rows.push({
+          root: uri(secondInt),
+          sitting: uri(`${senate}sedutaassemblea/900`),
+          term: literal('19'),
+          day: literal('2025-08-01'),
+        });
+      if (query.includes(`<${ddlPhases[34]?.uri}>`))
+        rows.push({
+          root: uri(firstInt),
+          sitting: uri(`${senate}sedutaassemblea/900`),
+          term: literal('19'),
+          day: literal('2025-08-02'),
+        });
+      return rows;
+    }
+    if (query.includes('SELECT DISTINCT ?root ?number'))
+      return [firstInt, secondInt]
+        .filter((id) => query.includes(`<${id}>`))
+        .map((id) => ({
+          root: uri(id),
+          number: literal('900'),
+          senator: uri(`${senate}senatore/4512`),
+          name: literal('Ada Rossi'),
+          phase: literal(id === firstInt ? 'S.1034' : 'S.1000'),
+          phaseTerm: literal('19'),
+        }));
+    throw new Error(`Unexpected Senate debate request ${query}`);
+  });
+  const result = expectParity(
+    await runToolContract(searchDebatesTool, {
+      chamber: 'senato',
+      legislature: 19,
+      bill_key: '19:S.1000',
+    }),
+  );
+  expect(result.items).toMatchObject([
+    { key: 'senato:int_aula-19-900-2', bill_key: '19:S.1034' },
+    { key: 'senato:int_aula-19-900-1', bill_key: '19:S.1000' },
+  ]);
+  const rootCalls = requests.filter(({ query }) => query.includes('SELECT DISTINCT ?root ?term'));
+  expect(rootCalls.length).toBeGreaterThanOrEqual(2);
 });

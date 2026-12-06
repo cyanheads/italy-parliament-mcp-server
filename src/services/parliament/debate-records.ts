@@ -2,6 +2,7 @@
 
 import { cameraText } from './camera-text.js';
 import {
+  buildSenateDebateDetailsQuery,
   cameraInterventions,
   type DebateBinding,
   type DebateRoot,
@@ -10,14 +11,42 @@ import {
   invalidDebateData,
 } from './debate-queries.js';
 import type { DebateRow } from './debate-schema.js';
-import { parseBillKey } from './identifiers.js';
-import { type Chamber, encodePublishedLinkSpaces } from './sparql-client.js';
+import {
+  cameraBillNumberPattern,
+  canonicalBillPhase,
+  compareBillPhaseKey,
+  parseBillKey,
+} from './identifiers.js';
+import { batchByChamber, type Chamber, encodePublishedLinkSpaces } from './sparql-client.js';
 
 const ocd = 'http://dati.camera.it/ocd/';
 const senate = 'http://dati.senato.it/';
+const cameraActUrl = new RegExp(
+  `^https?://dati\\.camera\\.it/ocd/attocamera\\.rdf/ac(?:[1-9]\\d*|costituente|consulta_nazionale|k(?:[1-9]|[12]\\d|30))_${cameraBillNumberPattern}$`,
+  'u',
+);
 type CameraRow = Extract<DebateRow, { chamber: 'camera' }>;
 type Speaker = CameraRow['speakers'][number];
 type SittingLink = CameraRow['sitting']['links'][number];
+
+function selectBills(
+  bills: ReadonlySet<string>,
+  preferredBills?: ReadonlySet<string>,
+): { bill_key?: string; bill_keys?: string[] } {
+  const sorted = [...bills].sort(compareBillPhaseKey);
+  const preferredLower = preferredBills
+    ? new Set([...preferredBills].map((candidate) => candidate.toLowerCase()))
+    : undefined;
+  const bill_key =
+    (preferredLower
+      ? sorted.find((candidate) => preferredLower.has(candidate.toLowerCase()))
+      : undefined) ?? sorted[0];
+  if (!bill_key) return {};
+  return {
+    bill_key,
+    ...(sorted.length > 1 && { bill_keys: sorted }),
+  };
+}
 
 function grouped(rows: DebateBinding[], chamber: Chamber) {
   return Map.groupBy(rows, (row) => row.root?.value || invalidDebateData(chamber));
@@ -42,6 +71,7 @@ function cameraRecord(
   root: DebateRoot,
   details: DebateBinding[],
   interventions: DebateBinding[],
+  preferredBills?: ReadonlySet<string>,
 ): CameraRow {
   const key = debateRecordKey('camera', root.sitting, `${ocd}seduta.rdf/`);
   const body = key.startsWith('camera:BF_') ? 'committee' : 'aula';
@@ -106,17 +136,11 @@ function cameraRecord(
   }
   const bills = new Set(
     fields('bill').flatMap((value) => {
-      if (
-        !/^https?:\/\/dati\.camera\.it\/ocd\/attocamera\.rdf\/ac(?:\d+|costituente|k\d+)_\d+(?:-[\w-]+)?$/u.test(
-          value,
-        )
-      )
-        return [];
-      const bill = parseBillKey(value).key;
-      return bill ? [bill] : [];
+      if (!cameraActUrl.test(value)) return [];
+      const parsed = parseBillKey(value);
+      return parsed.key && parsed.legislature === root.legislature ? [parsed.key] : [];
     }),
   );
-  const [bill] = bills;
   return {
     key: root.position.key,
     chamber: 'camera',
@@ -134,11 +158,15 @@ function cameraRecord(
     },
     speakers: [...speakers.values()],
     speaker_count: people.size,
-    ...(bills.size === 1 && bill && { bill_key: bill }),
+    ...selectBills(bills, preferredBills),
   };
 }
 
-function senateRecord(root: DebateRoot, details: DebateBinding[]): DebateRow {
+function senateRecord(
+  root: DebateRoot,
+  details: DebateBinding[],
+  preferredBills?: ReadonlySet<string>,
+): DebateRow {
   const senator = details[0]?.senator?.value;
   if (!senator) invalidDebateData('senato');
   const senatorKey = debateRecordKey('senato', senator, `${senate}senatore/`);
@@ -150,12 +178,16 @@ function senateRecord(root: DebateRoot, details: DebateBinding[]): DebateRow {
   const bills = new Set(
     details.flatMap((row) => {
       const phase = row.phase?.value;
-      return phase && row.phaseTerm?.value === String(root.legislature)
-        ? [`${root.legislature}:${phase}`]
-        : [];
+      if (
+        !phase ||
+        row.phaseTerm?.value !== String(root.legislature) ||
+        !canonicalBillPhase.test(phase)
+      )
+        return [];
+      const parsed = parseBillKey(`${root.legislature}:${phase}`);
+      return parsed.key ? [parsed.key] : [];
     }),
   );
-  const [bill] = bills;
   const sittingPrefix = root.sitting.slice(0, root.sitting.lastIndexOf('/') + 1);
   if (!sittingPrefix.startsWith(senate)) invalidDebateData('senato');
   return {
@@ -177,19 +209,20 @@ function senateRecord(root: DebateRoot, details: DebateBinding[]): DebateRow {
         ...(agendaTitle && { title: agendaTitle }),
       },
     }),
-    ...(bills.size === 1 &&
-      bill &&
-      /^[^:]+:[CS]\.\d+(?:-[\w-]+)?$/u.test(bill) && { bill_key: bill }),
+    ...selectBills(bills, preferredBills),
   };
 }
 
 /** Hydrate only the roots selected for the return page, in bounded source batches. */
-export async function hydrateDebates(chamber: Chamber, roots: DebateRoot[], signal: AbortSignal) {
+export async function hydrateDebates(
+  chamber: Chamber,
+  roots: DebateRoot[],
+  signal: AbortSignal,
+  preferredBills?: ReadonlySet<string>,
+) {
   const result = new Map<string, DebateRow>();
-  // Senate sends these queries over GET. Camera sends them in a POST body.
-  const batchSize = chamber === 'senato' ? 10 : 25;
-  for (let start = 0; start < roots.length; start += batchSize) {
-    const batch = roots.slice(start, start + batchSize);
+  // Senate sends these queries over GET (bounded by URL length). Camera sends them in a POST body.
+  for (const batch of batchByChamber(chamber, roots, 25, buildSenateDebateDetailsQuery)) {
     const [details, interventions] = await Promise.all([
       debateDetails(chamber, batch, signal),
       chamber === 'camera' ? cameraInterventions(batch, signal) : [],
@@ -202,8 +235,8 @@ export async function hydrateDebates(chamber: Chamber, roots: DebateRoot[], sign
       result.set(
         root.id,
         chamber === 'camera'
-          ? cameraRecord(root, rows, speeches.get(root.id) ?? [])
-          : senateRecord(root, rows),
+          ? cameraRecord(root, rows, speeches.get(root.id) ?? [], preferredBills)
+          : senateRecord(root, rows, preferredBills),
       );
     }
   }

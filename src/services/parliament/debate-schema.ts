@@ -88,7 +88,15 @@ const common = {
   bill_key: z
     .string()
     .optional()
-    .describe('Unambiguous published bill phase linked to the debate.'),
+    .describe(
+      'Matched bill phase when filtered by bill_key, or the lowest-numbered linked bill phase.',
+    ),
+  bill_keys: z
+    .array(z.string().describe('Linked bill phase key.'))
+    .optional()
+    .describe(
+      'All linked bill phases in bill-number order when a debate links more than one bill.',
+    ),
 };
 
 export const debateOutput = z.strictObject({
