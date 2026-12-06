@@ -18,7 +18,6 @@ import {
   memberRows,
   memberValues,
   senateCounterparts,
-  senateMandate,
 } from './member-crosswalk.js';
 import {
   type MemberProfile,
@@ -37,7 +36,15 @@ import {
 } from './pagination.js';
 import { currentLegislature } from './reference.js';
 import { legislatures } from './reference-data.js';
-import { type Chamber, chamberSchema, sourceSchema, sourcesFor } from './sparql-client.js';
+import {
+  type Chamber,
+  chamberSchema,
+  senateGetUrlLength,
+  senateGetUrlMaxBytes,
+  sourceSchema,
+  sourcesFor,
+  sparqlPrefixes,
+} from './sparql-client.js';
 import { rdfLiteral, searchTerms } from './sparql-literal.js';
 
 const toolName = 'itparl_search_members';
@@ -160,9 +167,7 @@ function graph(chamber: Chamber) {
 async function findGroup(chamber: Chamber, key: string, signal: AbortSignal) {
   const rows = await memberRows(
     chamber,
-    `SELECT DISTINCT ?org ${graph(chamber)} WHERE {
-    ?org a ocd:gruppoParlamentare . FILTER(STRENDS(STR(?org), ${rdfLiteral(`/${key}`)}))
-  } LIMIT 2`,
+    `SELECT DISTINCT ?org ${graph(chamber)} WHERE { ?org a ocd:gruppoParlamentare . FILTER(STRENDS(STR(?org), ${rdfLiteral(`/${key}`)})) } LIMIT 2`,
     signal,
     searchTtlMs,
   );
@@ -173,40 +178,117 @@ async function findGroup(chamber: Chamber, key: string, signal: AbortSignal) {
   return org.value;
 }
 
-function activeInterval(chamber: Chamber, entity: string, today: string, prefix: string): string {
-  const [start, end, day] =
-    chamber === 'camera'
-      ? ['ocd:startDate', 'ocd:endDate', today.replaceAll('-', '')]
-      : ['osr:inizio', 'osr:fine', today];
-  return `OPTIONAL { ${entity} ${start} ?${prefix}Start }
-    OPTIONAL { ${entity} ${end} ?${prefix}End }
-    FILTER(BOUND(?${prefix}Start) && STR(?${prefix}Start) <= ${rdfLiteral(day)}
-      && (!BOUND(?${prefix}End) || STR(?${prefix}End) = "" || STR(?${prefix}End) >= ${rdfLiteral(day)}))`;
+function cameraActiveInterval(entity: string, today: string, prefix: string): string {
+  const day = rdfLiteral(today.replaceAll('-', ''));
+  return `OPTIONAL { ${entity} ocd:startDate ?${prefix}Start }
+    OPTIONAL { ${entity} ocd:endDate ?${prefix}End }
+    FILTER(BOUND(?${prefix}Start) && STR(?${prefix}Start) <= ${day}
+      && (!BOUND(?${prefix}End) || STR(?${prefix}End) = "" || STR(?${prefix}End) >= ${day}))`;
 }
 
-function membershipPredicate(
-  chamber: Chamber,
-  { query, term, group, active, today }: Predicate,
-): string {
+function cameraMembershipPredicate({ query, term, group, active, today }: Predicate): string {
   const terms = query.map(
     (word) =>
       `FILTER(CONTAINS(CONCAT(LCASE(STR(?given)), " ", LCASE(STR(?surname))), ${rdfLiteral(word)}))`,
   );
-  const groupFilter =
-    group &&
-    (chamber === 'camera'
-      ? `?deputy ocd:aderisce ?adhesion . ?adhesion ocd:rif_gruppoParlamentare <${group}> .`
-      : `?person ocd:aderisce ?adhesion . ?adhesion osr:gruppo <${group}> .
-      OPTIONAL { ?adhesion osr:legislatura ?groupTerm } OPTIONAL { ?adhesion osr:inizio ?groupFrom }
-      OPTIONAL { ?adhesion osr:fine ?groupTo } OPTIONAL { ?mandate osr:inizio ?mandateFrom } OPTIONAL { ?mandate osr:fine ?mandateTo }
-      FILTER((BOUND(?groupTerm) && ?groupTerm = ?term) ||
-        (!BOUND(?groupTerm) && (!BOUND(?groupFrom) || !BOUND(?mandateTo) || STR(?groupFrom) <= STR(?mandateTo))
-          && (!BOUND(?groupTo) || !BOUND(?mandateFrom) || STR(?groupTo) >= STR(?mandateFrom))))`);
-  return `${memberNamePattern(chamber)} ${chamber === 'camera' ? cameraDeputy : senateMandate}
-    ${term === undefined ? '' : `FILTER(?term = ${termSelector(chamber, term)})`}
-    ${active ? activeInterval(chamber, '?mandate', today, 'mandateActive') : ''}
-    ${groupFilter ?? ''} ${group && active ? activeInterval(chamber, '?adhesion', today, 'groupActive') : ''}
+  const groupFilter = group
+    ? `?deputy ocd:aderisce ?adhesion . ?adhesion ocd:rif_gruppoParlamentare <${group}> .`
+    : '';
+  return `${memberNamePattern('camera')} ${cameraDeputy}
+    ${term === undefined ? '' : `FILTER(?term = ${termSelector('camera', term)})`}
+    ${active ? cameraActiveInterval('?mandate', today, 'mandateActive') : ''}
+    ${groupFilter} ${group && active ? cameraActiveInterval('?adhesion', today, 'groupActive') : ''}
     ${terms.join('\n')}`;
+}
+
+const worstSenateMemberSort: Sort = [
+  'alberti casellati della valle',
+  'maria elisabetta giovanna',
+  'senato:9999999',
+];
+
+function senateContinuation(after: Sort | undefined): string {
+  if (!after) return '';
+  const [last, first, key] = after;
+  const l = rdfLiteral(last);
+  const f = rdfLiteral(first);
+  const u = rdfLiteral(parseMemberId(key).uri);
+  return `?l>${l}||(?l=${l}&&(?f>${f}||(?f=${f}&&?u>${u})))`;
+}
+
+function senateMembershipPredicate(
+  { term, group, active, today }: Predicate,
+  queryTerms: readonly string[],
+): string {
+  const day = rdfLiteral(today);
+  const parts = [
+    `?p foaf:firstName ?g; foaf:lastName ?s; osr:mandato ?m${group ? '; ocd:aderisce ?a' : ''} .`,
+    active ? '?m osr:legislatura ?t; osr:inizio ?ms .' : '?m osr:legislatura ?t .',
+  ];
+  const filters = ['STRSTARTS(STR(?m),"http://dati.senato.it/mandato/S_")'];
+  if (term !== undefined) filters.push(`?t=${termSelector('senato', term)}`);
+  if (active) {
+    parts.push('OPTIONAL { ?m osr:fine ?me }');
+    filters.push(`STR(?ms)<=${day}&&(!BOUND(?me)||STR(?me)=""||STR(?me)>=${day})`);
+  }
+  if (group) {
+    parts.push(
+      active ? `?a osr:gruppo <${group}>; osr:inizio ?gs .` : `?a osr:gruppo <${group}> .`,
+      'OPTIONAL { ?a osr:legislatura ?gt }',
+    );
+    if (active) {
+      parts.push('OPTIONAL { ?a osr:fine ?ge }');
+      filters.push(
+        `STR(?gs)<=${day}&&(!BOUND(?ge)||STR(?ge)=""||STR(?ge)>=${day})&&(!BOUND(?gt)||?gt=?t)`,
+      );
+    } else {
+      parts.push(
+        'OPTIONAL { ?a osr:inizio ?gs }',
+        'OPTIONAL { ?a osr:fine ?ge }',
+        'OPTIONAL { ?m osr:inizio ?ms }',
+        'OPTIONAL { ?m osr:fine ?me }',
+      );
+      filters.push(
+        '((BOUND(?gt)&&?gt=?t)||(!BOUND(?gt)&&(!BOUND(?gs)||!BOUND(?me)||STR(?gs)<=STR(?me))&&(!BOUND(?ge)||!BOUND(?ms)||STR(?ge)>=STR(?ms))))',
+      );
+    }
+  }
+  for (const word of queryTerms) {
+    filters.push(`CONTAINS(LCASE(CONCAT(STR(?g)," ",STR(?s))),${rdfLiteral(word)})`);
+  }
+  parts.push(`FILTER(${filters.join('&&')})`);
+  return parts.join(' ');
+}
+
+function buildSenateCandidateQuery(
+  predicate: Predicate,
+  queryTerms: readonly string[],
+  after: Sort | undefined,
+): string {
+  const continuation = senateContinuation(after);
+  const inner = `SELECT ?p (MIN(LCASE(STR(?s))) AS ?l) (MIN(LCASE(STR(?g))) AS ?f) (STR(?p) AS ?u) WHERE { ${senateMembershipPredicate(predicate, queryTerms)} } GROUP BY ?p`;
+  return `SELECT ?p ?l ?f ?u WHERE { { ${inner} }${continuation ? ` FILTER(${continuation})` : ''} } ORDER BY ?l ?f ?u LIMIT ${batchSize}`;
+}
+
+function senatePrefilters(predicate: Predicate, after: Sort | undefined): string[] {
+  const fits = (terms: readonly string[], boundary: Sort) => {
+    const body = buildSenateCandidateQuery(predicate, terms, boundary);
+    const prefixes = sparqlPrefixes(body);
+    return senateGetUrlLength(prefixes ? `${prefixes} ${body}` : body) <= senateGetUrlMaxBytes;
+  };
+  const prefilters: string[] = [];
+  for (const word of predicate.query.toSorted((a, b) => b.length - a.length)) {
+    const candidate = [...prefilters, word];
+    if (fits(candidate, worstSenateMemberSort) && (!after || fits(candidate, after))) {
+      prefilters.push(word);
+    }
+  }
+  return prefilters;
+}
+
+function matchesMemberQuery(first: string, last: string, query: readonly string[]): boolean {
+  const full = `${first} ${last}`.toLowerCase();
+  return query.every((word) => full.includes(word));
 }
 
 async function candidates(
@@ -215,6 +297,39 @@ async function candidates(
   after: Sort | undefined,
   signal: AbortSignal,
 ): Promise<Candidate[]> {
+  if (chamber === 'senato') {
+    const matched: Candidate[] = [];
+    let boundary = after;
+    for (;;) {
+      signal.throwIfAborted();
+      const prefilters = senatePrefilters(predicate, boundary);
+      const clientFilter = prefilters.length < predicate.query.length;
+      const rows = await memberRows(
+        'senato',
+        buildSenateCandidateQuery(predicate, prefilters, boundary),
+        signal,
+        searchTtlMs,
+      );
+      let lastSort: Sort | undefined;
+      for (const row of rows) {
+        const key = row.p?.value;
+        if (!key) throw invalidResponse('senato');
+        const id = parseMemberId(key);
+        const sort = sortSchema.safeParse([row.l?.value, row.f?.value, id.key]);
+        if (id.chamber !== 'senato' || !sort.success) throw invalidResponse('senato');
+        lastSort = sort.data;
+        if (!clientFilter || matchesMemberQuery(sort.data[1], sort.data[0], predicate.query)) {
+          matched.push({ id, sort: sort.data });
+          if (matched.length === batchSize) return matched;
+        }
+      }
+      if (rows.length < batchSize) return matched;
+      if (!lastSort || (boundary && compareSort(boundary, lastSort) >= 0)) {
+        throw invalidResponse('senato');
+      }
+      boundary = lastSort;
+    }
+  }
   const order = ['?last', '?first', '?uri'];
   const continuation = after
     ? order.reduceRight((remaining, key, index) => {
@@ -224,14 +339,10 @@ async function candidates(
         return `${key} > ${value}${remaining ? ` || (${key} = ${value} && (${remaining}))` : ''}`;
       }, '')
     : '';
+  const inner = `SELECT DISTINCT ?person (MIN(LCASE(STR(?surname))) AS ?last) (MIN(LCASE(STR(?given))) AS ?first) (STR(?person) AS ?uri) WHERE { ${cameraMembershipPredicate(predicate)} } GROUP BY ?person`;
   const rows = await memberRows(
     chamber,
-    `SELECT DISTINCT ?person ${order.join(' ')} ${graph(chamber)} WHERE {
-    { SELECT DISTINCT ?person (MIN(LCASE(STR(?surname))) AS ?last) (MIN(LCASE(STR(?given))) AS ?first)
-        (STR(?person) AS ?uri) WHERE { ${membershipPredicate(chamber, predicate)} }
-      GROUP BY ?person }
-    ${continuation ? `FILTER(${continuation})` : ''}
-  } ORDER BY ${order.join(' ')} LIMIT ${batchSize}`,
+    `SELECT DISTINCT ?person ${order.join(' ')} ${graph(chamber)} WHERE { { ${inner} }${continuation ? ` FILTER(${continuation})` : ''} } ORDER BY ${order.join(' ')} LIMIT ${batchSize}`,
     signal,
     searchTtlMs,
   );
@@ -250,20 +361,24 @@ async function cameraMatches(ids: readonly MemberId[], predicate: Predicate, sig
   const rows = await memberRows(
     'camera',
     `SELECT DISTINCT ?person FROM <${cameraGraph}> WHERE {
-    VALUES ?person { ${memberValues(ids)} } ${membershipPredicate('camera', predicate)} }`,
+    VALUES ?person { ${memberValues(ids)} } ${cameraMembershipPredicate(predicate)} }`,
     signal,
     searchTtlMs,
   );
   return new Set(rows.flatMap((row) => (row.person ? [row.person.value] : [])));
 }
 
-function compare(left: Candidate, right: Candidate): number {
-  for (const [index, value] of left.sort.entries()) {
-    const other = right.sort[index];
+function compareSort(left: Sort, right: Sort): number {
+  for (const [index, value] of left.entries()) {
+    const other = right[index];
     if (other !== undefined && value !== other)
       return Buffer.compare(Buffer.from(value), Buffer.from(other));
   }
   return 0;
+}
+
+function compare(left: Candidate, right: Candidate): number {
+  return compareSort(left.sort, right.sort);
 }
 
 async function hydrate(
@@ -277,12 +392,9 @@ async function hydrate(
   const senate = items.filter(({ id }) => id.chamber === 'senato').map(({ id }) => id);
   const allSources = chambers.length === 2;
   const [senateLinks, cameraLinks] = allSources
-    ? await Promise.all([
-        Promise.all(memberBatches(camera).map((ids) => senateCounterparts(ids, signal))),
-        cameraCounterparts(senate, signal),
-      ])
-    : [[], undefined];
-  const links = new Map([...senateLinks.flatMap((result) => [...result]), ...(cameraLinks ?? [])]);
+    ? await Promise.all([senateCounterparts(camera, signal), cameraCounterparts(senate, signal)])
+    : [undefined, undefined];
+  const links = new Map([...(senateLinks ?? []), ...(cameraLinks ?? [])]);
   const alternates = [...links.values()].flatMap(({ alternate }) => (alternate ? [alternate] : []));
   const profiles = new Map<string, MemberProfile>(
     (
@@ -290,8 +402,12 @@ async function hydrate(
         ...memberBatches([...camera, ...alternates.filter((id) => id.chamber === 'camera')]).map(
           (ids) => memberProfiles('camera', ids, false, signal),
         ),
-        ...memberBatches([...senate, ...alternates.filter((id) => id.chamber === 'senato')]).map(
-          (ids) => memberProfiles('senato', ids, false, signal),
+        memberProfiles(
+          'senato',
+          [...senate, ...alternates.filter((id) => id.chamber === 'senato')],
+          false,
+          signal,
+          today,
         ),
       ])
     ).flatMap((result) => [...result]),

@@ -19,6 +19,7 @@ import {
   memberValues,
   resolveMemberIds,
   senateMandate,
+  senateMemberRows,
   senateMembers,
 } from './member-crosswalk.js';
 import {
@@ -27,6 +28,7 @@ import {
   type SelectResult,
   senateFallbackReason,
 } from './sparql-client.js';
+import { rdfLiteral } from './sparql-literal.js';
 
 type Row = SelectResult['rows'][number];
 const url = z
@@ -146,15 +148,8 @@ const cameraMandateDetails = `${cameraMandateDates}
     OPTIONAL { ?election ocd:tipoElezione ?electionType }
   }
   OPTIONAL { ?deputy dcterms:isReferencedBy ?page }`;
-const senateMandateDates = `${senateMandate}
-  OPTIONAL { ?mandate osr:inizio ?start }
-  OPTIONAL { ?mandate osr:fine ?end }`;
-const senateMandateDetails = `${senateMandateDates}
-  OPTIONAL { ?mandate osr:tipoFineMandato ?reason }
-  OPTIONAL { ?mandate osr:tipoElezione ?elected }
-  OPTIONAL { ?mandate osr:tipoMandato ?electionType }
-  OPTIONAL { ?mandate osr:regioneElezione ?region }
-  OPTIONAL { ?mandate osr:collegioElezione ?constituency }`;
+const senateMandateDates = `${senateMandate} OPTIONAL { ?mandate osr:inizio ?start } OPTIONAL { ?mandate osr:fine ?end }`;
+const senateMandateDetails = `${senateMandateDates} OPTIONAL { ?mandate osr:tipoFineMandato ?reason } OPTIONAL { ?mandate osr:tipoElezione ?elected } OPTIONAL { ?mandate osr:tipoMandato ?electionType } OPTIONAL { ?mandate osr:regioneElezione ?region } OPTIONAL { ?mandate osr:collegioElezione ?constituency }`;
 
 const publishedTerms = {
   camera: {
@@ -170,25 +165,37 @@ const publishedTerms = {
       OPTIONAL { ?membership dc:type ?role }`,
   },
   senato: {
-    bio: `OPTIONAL { ?person osr:dataNascita ?born } OPTIONAL { ?person osr:cittaNascita ?place }
-      OPTIONAL { ?person osr:professione ?occupation . ?occupation rdfs:label ?profession }`,
-    group: `?person ocd:aderisce ?membership . ?membership osr:gruppo ?org .
-      OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start }
-      OPTIONAL { ?membership osr:fine ?end }
-      OPTIONAL { ?membership rdfs:label ?label }`,
-    committee: `?person osr:afferisce ?membership . ?membership osr:commissione ?org .
-      OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start }
-      OPTIONAL { ?membership osr:fine ?end } OPTIONAL { ?membership osr:carica ?role }
-      OPTIONAL { ?membership rdfs:label ?label }`,
+    bio: 'OPTIONAL { ?person osr:dataNascita ?born } OPTIONAL { ?person osr:cittaNascita ?place } OPTIONAL { ?person osr:professione ?occupation . ?occupation rdfs:label ?profession }',
+    group:
+      '?person ocd:aderisce ?membership . ?membership osr:gruppo ?org . OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start } OPTIONAL { ?membership osr:fine ?end } OPTIONAL { ?membership rdfs:label ?label }',
+    committee:
+      '?person osr:afferisce ?membership . ?membership osr:commissione ?org . OPTIONAL { ?membership osr:legislatura ?term } OPTIONAL { ?membership osr:inizio ?start } OPTIONAL { ?membership osr:fine ?end } OPTIONAL { ?membership osr:carica ?role } OPTIONAL { ?membership rdfs:label ?label }',
   },
 };
-const senateTitles = `OPTIONAL { ?org osr:denominazione ?denomination . ?denomination osr:titolo ?name .
-  OPTIONAL { ?denomination osr:inizio ?nameStart } OPTIONAL { ?denomination osr:fine ?nameEnd }
-  FILTER((!BOUND(?start) || !BOUND(?nameEnd) || STR(?nameEnd) >= STR(?start)) &&
-    (!BOUND(?end) || !BOUND(?nameStart) || STR(?nameStart) <= STR(?end))) }`;
+
+function senateTitles(activeOn?: string): string {
+  if (activeOn) {
+    const day = rdfLiteral(activeOn);
+    return `OPTIONAL { ?org osr:denominazione ?denomination . ?denomination osr:titolo ?name; osr:inizio ?nameStart . OPTIONAL { ?denomination osr:fine ?nameEnd } FILTER(STR(?nameStart) <= ${day} && (!BOUND(?nameEnd) || STR(?nameEnd) = "" || STR(?nameEnd) >= ${day})) }`;
+  }
+  return 'OPTIONAL { ?org osr:denominazione ?denomination . ?denomination osr:titolo ?name . OPTIONAL { ?denomination osr:inizio ?nameStart } OPTIONAL { ?denomination osr:fine ?nameEnd } FILTER((!BOUND(?start) || !BOUND(?nameEnd) || STR(?nameEnd) >= STR(?start)) && (!BOUND(?end) || !BOUND(?nameStart) || STR(?nameStart) <= STR(?end))) }';
+}
+
 const government = `?post a ocd:membroGoverno; ocd:rif_persona ?person; ocd:rif_governo ?org .
-  OPTIONAL { ?post ocd:incaricoGovernativo ?role } OPTIONAL { ?post ocd:rif_leg ?term }
-  OPTIONAL { ?post ocd:startDate ?start } OPTIONAL { ?post ocd:endDate ?end }`;
+  OPTIONAL { ?post ocd:incaricoGovernativo ?role } OPTIONAL { ?post rdfs:label ?label }
+  OPTIONAL { ?post ocd:rif_leg ?term } OPTIONAL { ?post ocd:startDate ?start } OPTIONAL { ?post ocd:endDate ?end }`;
+const governmentLabelDateSuffix = / \(\d{2}\.\d{2}\.\d{4}(?:-\d{2}\.\d{2}\.\d{4})?\)$/u;
+
+/** Resolve a Camera government appointment role, falling back to its dated rdfs:label. */
+export function governmentRole(
+  role: string | undefined,
+  label: string | undefined,
+): string | undefined {
+  if (role) return role;
+  if (!label) return undefined;
+  const stripped = cameraText(label).replace(governmentLabelDateSuffix, '').trim();
+  return stripped || undefined;
+}
 
 function selectPeople(
   chamber: Chamber,
@@ -197,11 +204,17 @@ function selectPeople(
   body: string,
   signal: AbortSignal,
 ) {
+  if (chamber === 'senato') {
+    return senateMemberRows(
+      ids,
+      (batch) =>
+        `SELECT DISTINCT ?person ${fields} WHERE { ${senateMembers(batch)} ${body} } ORDER BY ?person ${fields}`,
+      signal,
+    );
+  }
   return memberRows(
     chamber,
-    `SELECT DISTINCT ?person ${fields} ${chamber === 'camera' ? `FROM <${cameraGraph}>` : ''} WHERE {
-    ${chamber === 'camera' ? `VALUES ?person { ${memberValues(ids)} }` : senateMembers(ids)} ${body}
-  } ORDER BY ?person ${fields}`,
+    `SELECT DISTINCT ?person ${fields} FROM <${cameraGraph}> WHERE { VALUES ?person { ${memberValues(ids)} } ${body} } ORDER BY ?person ${fields}`,
     signal,
   );
 }
@@ -245,6 +258,7 @@ export async function memberProfiles(
   ids: readonly MemberId[],
   detail: boolean,
   signal: AbortSignal,
+  activeOn?: string,
 ) {
   const profiles = new Map<string, MemberProfile>();
   if (!ids.length) return profiles;
@@ -255,8 +269,11 @@ export async function memberProfiles(
   const mandateDates = chamber === 'camera' ? cameraMandateDates : senateMandateDates;
   const mandateDetails = chamber === 'camera' ? cameraMandateDetails : senateMandateDetails;
   const fields = '?org ?term ?name ?label ?role ?start ?end';
+  const groupFields =
+    chamber === 'senato' && !detail ? '?org ?term ?name ?label ?start ?end' : fields;
   const groupRole =
     chamber === 'senato' && detail ? 'OPTIONAL { ?membership osr:carica ?role }' : '';
+  const groupTitles = chamber === 'senato' ? senateTitles(detail ? undefined : activeOn) : '';
   const [identities, mandates, groups, committees, governmentPosts] = await Promise.all([
     selectPeople(
       chamber,
@@ -279,8 +296,8 @@ export async function memberProfiles(
     selectPeople(
       chamber,
       ids,
-      fields,
-      `${terms.group} ${groupRole} ${chamber === 'senato' ? senateTitles : ''}`,
+      groupFields,
+      [terms.group, groupRole, groupTitles].filter(Boolean).join(' '),
       signal,
     ),
     detail
@@ -288,12 +305,12 @@ export async function memberProfiles(
           chamber,
           ids,
           fields,
-          `${terms.committee} ${chamber === 'senato' ? senateTitles : ''}`,
+          [terms.committee, chamber === 'senato' ? senateTitles() : ''].filter(Boolean).join(' '),
           signal,
         )
       : [],
     detail && chamber === 'camera'
-      ? selectPeople(chamber, ids, '?org ?term ?role ?start ?end', government, signal)
+      ? selectPeople(chamber, ids, '?org ?term ?role ?label ?start ?end', government, signal)
       : [],
   ]);
   for (const id of ids) {
@@ -364,7 +381,7 @@ export async function memberProfiles(
               const key = row.org?.value;
               if (!key || row.org?.type !== 'uri') return [];
               const legislature = parseTerm(row.term?.value);
-              const role = row.role?.value;
+              const role = governmentRole(row.role?.value, row.label?.value);
               return [
                 {
                   key,

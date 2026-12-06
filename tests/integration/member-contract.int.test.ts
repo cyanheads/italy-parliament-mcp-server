@@ -3,6 +3,8 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getMemberTool } from '@/mcp-server/tools/definitions/get-member.tool.js';
 import { searchMembersTool } from '@/mcp-server/tools/definitions/search-members.tool.js';
+import { governmentRole } from '@/services/parliament/member-profile.js';
+import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
 import {
   camera,
   continuation,
@@ -109,20 +111,21 @@ it('returns the Camera profile with its published photo and the Senate timeout r
 
 it('hydrates every senator on a maximum page and resumes before the first unseen identity', async () => {
   const identities = Array.from({ length: 101 }, (_, index) => `${senate}senatore/${4500 + index}`);
-  installSparqlFixture((query, chamber) => {
+  const requests = installSparqlFixture((query, chamber) => {
     expect(chamber).toBe('senato');
+    if (senateGetUrlLength(query) > senateGetUrlMaxBytes)
+      return new Response(null, { status: 403 });
     if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
-    if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri')) {
-      const after = identities.findIndex((v) => query.includes(`?uri > "${v}"`));
+    if (query.includes('SELECT ?p ?l ?f ?u')) {
+      const after = identities.findIndex((v) => query.includes(`?u>"${v}"`));
       return identities.slice(after + 1, after + 26).map((v) => ({
-        person: uri(v),
-        last: literal('rossi'),
-        first: literal('ada'),
-        uri: literal(v),
+        p: uri(v),
+        l: literal('rossi'),
+        f: literal('ada'),
+        u: literal(v),
       }));
     }
     const selected = identities.filter((v) => query.includes(`<${v}>`));
-    if (selected.length > 12) return new Response(null, { status: 403 });
     if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
     if (query.includes('SELECT DISTINCT ?person ?given'))
       return selected.map((v) => ({
@@ -152,6 +155,12 @@ it('hydrates every senator on a maximum page and resumes before the first unseen
     await runToolContract(searchMembersTool, { ...args, cursor: continuation(first) }),
   );
   expect(next).toMatchObject({ items: [{ member_id: 'senato:4600' }], next_cursor: null });
+  for (const { query } of requests) {
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+  }
+  expect(
+    requests.filter(({ query }) => query.includes('SELECT DISTINCT ?person ?org')).length,
+  ).toBeGreaterThan(1);
 });
 
 it('follows a published crosswalk and preserves multiple mandates and roles', async () => {
@@ -488,4 +497,710 @@ it('returns a capped empty member page and rejects a group from the wrong chambe
   });
   expect(resultText(invalid)).toContain('different chamber');
   expect(requests).toHaveLength(beforeInvalid);
+});
+
+it('keeps active Senate group search, cursor continuation, and hydration within the Senate GET URL budget', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-06T12:00:00Z'));
+  const groupUri = `${senate}gruppo/33`;
+  const firstSenator = `${senate}senatore/32586`;
+  const secondSenator = `${senate}senatore/36386`;
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    if (senateGetUrlLength(query) > senateGetUrlMaxBytes)
+      return new Response(null, { status: 403 });
+    if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+    if (query.includes('STRENDS(STR(?org), "/33")')) return [{ org: uri(groupUri) }];
+    if (query.includes('SELECT ?p ?l ?f ?u')) {
+      expect(query).toContain(`<${groupUri}>`);
+      expect(query).toContain('"2026-12-06"');
+      if (query.includes(`?u>"${firstSenator}"`)) {
+        return [
+          {
+            p: uri(secondSenator),
+            l: literal('bizzotto'),
+            f: literal('mara'),
+            u: literal(secondSenator),
+          },
+        ];
+      }
+      return [
+        {
+          p: uri(firstSenator),
+          l: literal('bergesio'),
+          f: literal('giorgio maria'),
+          u: literal(firstSenator),
+        },
+        {
+          p: uri(secondSenator),
+          l: literal('bizzotto'),
+          f: literal('mara'),
+          u: literal(secondSenator),
+        },
+      ];
+    }
+    if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
+    const personUri = query.includes(`<${secondSenator}>`) ? secondSenator : firstSenator;
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return personUri === secondSenator
+        ? [{ person: uri(secondSenator), given: literal('Mara'), surname: literal('Bizzotto') }]
+        : [
+            {
+              person: uri(firstSenator),
+              given: literal('Giorgio Maria'),
+              surname: literal('Bergesio'),
+            },
+          ];
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return [
+        {
+          person: uri(personUri),
+          mandate: uri(`${senate}mandato/S_19_${personUri.split('/').at(-1)}_1`),
+          term: literal('19'),
+          start: literal('2022-10-13'),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?org'))
+      return [
+        {
+          person: uri(personUri),
+          org: uri(groupUri),
+          term: literal('19'),
+          name: literal("Lega Salvini Premier - Partito Sardo d'Azione"),
+          start: literal('2022-10-18'),
+        },
+      ];
+    throw new Error(`Unexpected Senate group search request ${query}`);
+  });
+  const args = {
+    group_id: 'senato:33',
+    legislature: 19,
+    current: true,
+    limit: 1,
+  } as const;
+  const page1 = expectParity(await runToolContract(searchMembersTool, args));
+  expect(page1).toMatchObject({
+    legislature_applied: 19,
+    items: [
+      {
+        member_id: 'senato:32586',
+        name: 'Giorgio Maria Bergesio',
+        current_chamber: 'senato',
+        current_group: {
+          key: 'senato:33',
+          name: "Lega Salvini Premier - Partito Sardo d'Azione",
+        },
+      },
+    ],
+    next_cursor: expect.any(String),
+  });
+  const page2 = expectParity(
+    await runToolContract(searchMembersTool, { ...args, cursor: continuation(page1) }),
+  );
+  expect(page2).toMatchObject({
+    items: [
+      {
+        member_id: 'senato:36386',
+        name: 'Mara Bizzotto',
+        current_chamber: 'senato',
+      },
+    ],
+    next_cursor: null,
+  });
+  expect(requests.some(({ chamber }) => chamber === 'senato')).toBe(true);
+  for (const { query } of requests) {
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+  }
+});
+
+it('batches Senate reverse crosswalk lookups and historical group searches within the GET URL budget', async () => {
+  const deputies = Array.from(
+    { length: 101 },
+    (_, index) => `${camera}persona.rdf/pr${String(10_000_000_000_000 + index)}`,
+  );
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') {
+      if (senateGetUrlLength(query) > senateGetUrlMaxBytes)
+        return new Response(null, { status: 403 });
+      if (query.includes('SELECT DISTINCT ?person ?target')) return [];
+      if (query.includes('STRENDS(STR(?org), "/33")')) return [{ org: uri(`${senate}gruppo/33`) }];
+      if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+      if (query.includes('SELECT ?p ?l ?f ?u')) return [];
+      throw new Error(`Unexpected Senate request ${query}`);
+    }
+    if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
+    if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri')) {
+      const after = deputies.findIndex((value) => query.includes(`?uri > "${value}"`));
+      return deputies.slice(after + 1, after + 26).map((value) => ({
+        person: uri(value),
+        last: literal('rossi'),
+        first: literal('ada'),
+        uri: literal(value),
+      }));
+    }
+    const selected = deputies.filter((value) => query.includes(`<${value}>`));
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return selected.map((value) => ({
+        person: uri(value),
+        given: literal('Ada'),
+        surname: literal('Rossi'),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return selected.map((value) => ({
+        person: uri(value),
+        mandate: uri(`${camera}mandatoCamera.rdf/m${value.split('/pr').at(-1)}_17`),
+        term: term(17),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?org')) return [];
+    throw new Error(`Unexpected Camera request ${query}`);
+  });
+
+  const page = expectParity(
+    await runToolContract(searchMembersTool, { chamber: 'camera', legislature: 17, limit: 100 }),
+  );
+  expect(page.items).toHaveLength(100);
+  const senateLookups = requests.filter(
+    ({ chamber, query }) =>
+      chamber === 'senato' && query.includes('SELECT DISTINCT ?person ?target'),
+  );
+  expect(senateLookups.length).toBeGreaterThan(1);
+
+  const historical = expectParity(
+    await runToolContract(searchMembersTool, {
+      chamber: 'senato',
+      group_id: 'senato:33',
+      legislature: 18,
+      query: 'Borghesi',
+    }),
+  );
+  expect(historical).toMatchObject({ items: [], legislature_applied: 18, next_cursor: null });
+  const historicalCandidateQuery = requests.find(
+    ({ chamber, query }) => chamber === 'senato' && query.includes('SELECT ?p ?l ?f ?u'),
+  );
+  expect(historicalCandidateQuery?.query).toContain('BOUND(?gt)');
+  expect(historicalCandidateQuery?.query).toContain('STR(?gs)<=STR(?me)');
+
+  for (const { chamber, query } of requests) {
+    if (chamber === 'senato') {
+      expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+    }
+  }
+});
+
+it('falls back to decoded Camera government rdfs:label when incaricoGovernativo is absent', async () => {
+  const salvini = `${camera}persona.rdf/p302741`;
+  const g142 = `${camera}governo.rdf/g142`;
+  const g202 = `${camera}governo.rdf/g202`;
+  installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') return [];
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return [{ person: uri(salvini), given: literal('Matteo'), surname: literal('Salvini') }];
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return [
+        {
+          person: uri(salvini),
+          mandate: uri(`${camera}mandatoCamera.rdf/m302741_18`),
+          term: term(18),
+          start: literal('20180323'),
+          end: literal('20180614'),
+        },
+      ];
+    if (query.includes('ocd:aderisce ?membership') || query.includes('ocd:membro ?membership'))
+      return [];
+    if (query.includes('?post a ocd:membroGoverno')) {
+      expect(query).toContain('OPTIONAL { ?post rdfs:label ?label }');
+      return [
+        {
+          person: uri(salvini),
+          org: uri(g142),
+          term: term(18),
+          role: literal('Ministro incaricato'),
+          label: literal('Ministro dell&#39;Interno (31.05.2018-04.09.2019)'),
+          start: literal('20180531'),
+          end: literal('20190904'),
+        },
+        {
+          person: uri(salvini),
+          org: uri(g142),
+          term: term(18),
+          label: literal('Ministro dell&#39;Interno (31.05.2018-04.09.2019)'),
+          start: literal('20180531'),
+          end: literal('20190904'),
+        },
+        {
+          person: uri(salvini),
+          org: uri(g202),
+          term: term(19),
+          label: literal('Vicepresidente del Consiglio dei ministri (23.10.2022)'),
+          start: literal('20221023'),
+        },
+        {
+          person: uri(salvini),
+          org: uri(g202),
+          term: term(19),
+          label: literal(
+            'Ministro delle Infrastrutture e della mobilità sostenibili (23.10.2022-11.11.2022)',
+          ),
+          start: literal('20221023'),
+          end: literal('20221111'),
+        },
+        {
+          person: uri(salvini),
+          org: uri(g202),
+          term: term(19),
+          label: literal('Sottosegretario di Stato'),
+          start: literal('20221112'),
+        },
+        {
+          person: uri(salvini),
+          org: uri(g202),
+          term: term(19),
+          label: literal('   '),
+          start: literal('20221113'),
+        },
+      ];
+    }
+    throw new Error(`Unexpected Camera government request ${query}`);
+  });
+  const profile = expectParity(
+    await runToolContract(getMemberTool, { member_id: 'camera:302741' }),
+  );
+  expect(profile).toMatchObject({
+    found: true,
+    member_id: 'camera:302741',
+    government_posts: [
+      {
+        key: g142,
+        legislature: 18,
+        role: 'Ministro incaricato',
+        start_on: '2018-05-31',
+        end_on: '2019-09-04',
+      },
+      {
+        key: g142,
+        legislature: 18,
+        role: "Ministro dell'Interno",
+        start_on: '2018-05-31',
+        end_on: '2019-09-04',
+      },
+      {
+        key: g202,
+        legislature: 19,
+        role: 'Vicepresidente del Consiglio dei ministri',
+        start_on: '2022-10-23',
+      },
+      {
+        key: g202,
+        legislature: 19,
+        role: 'Ministro delle Infrastrutture e della mobilità sostenibili',
+        start_on: '2022-10-23',
+        end_on: '2022-11-11',
+      },
+      {
+        key: g202,
+        legislature: 19,
+        role: 'Sottosegretario di Stato',
+        start_on: '2022-11-12',
+      },
+      {
+        key: g202,
+        legislature: 19,
+        start_on: '2022-11-13',
+      },
+    ],
+  });
+  expect(profile.government_posts).not.toHaveProperty('5.role');
+});
+
+it('resolves Senate current_group on today for renamed groups while preserving detail history and ambiguity guards', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-06T12:00:00Z'));
+  const casellati = `${senate}senatore/32`;
+  const borghi = `${senate}senatore/29293`;
+  const historical = `${senate}senatore/10001`;
+  const ambiguous = `${senate}senatore/10002`;
+  const group56 = `${senate}gruppo/56`;
+  const group49 = `${senate}gruppo/49`;
+  const group91 = `${senate}gruppo/91`;
+  const group92 = `${senate}gruppo/92`;
+
+  installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+    if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+    if (query.includes('SELECT ?p ?l ?f ?u'))
+      return [
+        {
+          p: uri(casellati),
+          l: literal('alberti casellati'),
+          f: literal('maria elisabetta'),
+          u: literal(casellati),
+        },
+        {
+          p: uri(borghi),
+          l: literal('borghi'),
+          f: literal('enrico'),
+          u: literal(borghi),
+        },
+        {
+          p: uri(historical),
+          l: literal('storico'),
+          f: literal('paolo'),
+          u: literal(historical),
+        },
+        {
+          p: uri(ambiguous),
+          l: literal('doppio'),
+          f: literal('luca'),
+          u: literal(ambiguous),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return [
+        {
+          person: uri(casellati),
+          given: literal('Maria Elisabetta'),
+          surname: literal('Alberti Casellati'),
+        },
+        { person: uri(borghi), given: literal('Enrico'), surname: literal('Borghi') },
+        { person: uri(historical), given: literal('Paolo'), surname: literal('Storico') },
+        { person: uri(ambiguous), given: literal('Luca'), surname: literal('Doppio') },
+      ].filter((row) => query.includes(`<${row.person.value}>`));
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return [
+        {
+          person: uri(casellati),
+          mandate: uri(`${senate}mandato/S_19_32_1`),
+          term: literal('19'),
+          start: literal('2022-10-13'),
+        },
+        {
+          person: uri(borghi),
+          mandate: uri(`${senate}mandato/S_19_29293_1`),
+          term: literal('19'),
+          start: literal('2022-10-13'),
+        },
+        {
+          person: uri(historical),
+          mandate: uri(`${senate}mandato/S_18_10001_1`),
+          term: literal('18'),
+          start: literal('2018-03-23'),
+          end: literal('2022-10-12'),
+        },
+        {
+          person: uri(ambiguous),
+          mandate: uri(`${senate}mandato/S_19_10002_1`),
+          term: literal('19'),
+          start: literal('2022-10-13'),
+        },
+      ].filter((row) => query.includes(`<${row.person.value}>`));
+    if (query.includes('ocd:aderisce ?membership')) {
+      const activeOnToday = query.includes('STR(?nameStart) <= "2026-12-06"');
+      const rows = [
+        ...(activeOnToday
+          ? []
+          : [
+              {
+                person: uri(casellati),
+                org: uri(group56),
+                term: literal('19'),
+                name: literal('Forza Italia Berlusconi Presidente'),
+                start: literal('2022-10-18'),
+              },
+              {
+                person: uri(borghi),
+                org: uri(group91),
+                term: literal('19'),
+                name: literal('Italia Viva - Il Centro - Renew Europe'),
+                start: literal('2025-03-04'),
+              },
+            ]),
+        {
+          person: uri(casellati),
+          org: uri(group56),
+          term: literal('19'),
+          name: literal('Forza Italia - Berlusconi Presidente - PPE'),
+          start: literal('2022-10-18'),
+        },
+        {
+          person: uri(borghi),
+          org: uri(group49),
+          term: literal('19'),
+          name: literal('Partito Democratico - Italia Democratica e Progressista'),
+          start: literal('2022-10-18'),
+          end: literal('2023-04-25'),
+        },
+        {
+          person: uri(borghi),
+          org: uri(group91),
+          term: literal('19'),
+          name: literal('Italia Viva - Casa Riformista'),
+          start: literal('2025-03-04'),
+        },
+        {
+          person: uri(historical),
+          org: uri(group56),
+          term: literal('18'),
+          name: literal('Forza Italia - Berlusconi Presidente - PPE'),
+          start: literal('2018-03-27'),
+          end: literal('2022-10-12'),
+        },
+        {
+          person: uri(ambiguous),
+          org: uri(group91),
+          term: literal('19'),
+          name: literal('Italia Viva - Casa Riformista'),
+          start: literal('2022-10-18'),
+        },
+        {
+          person: uri(ambiguous),
+          org: uri(group92),
+          term: literal('19'),
+          name: literal("Civici d'Italia - UDC - Noi Moderati"),
+          start: literal('2022-10-18'),
+        },
+      ];
+      return rows.filter((row) => query.includes(`<${row.person.value}>`));
+    }
+    if (query.includes('osr:commissione ?org')) return [];
+    throw new Error(`Unexpected Senate renamed-group request ${query}`);
+  });
+
+  const search = expectParity(
+    await runToolContract(searchMembersTool, { chamber: 'senato', query: 'a', limit: 10 }),
+  );
+  expect(search.items).toEqual([
+    expect.objectContaining({
+      member_id: 'senato:32',
+      current_chamber: 'senato',
+      current_group: {
+        key: 'senato:56',
+        name: 'Forza Italia - Berlusconi Presidente - PPE',
+      },
+    }),
+    expect.objectContaining({
+      member_id: 'senato:29293',
+      current_chamber: 'senato',
+      current_group: {
+        key: 'senato:91',
+        name: 'Italia Viva - Casa Riformista',
+      },
+    }),
+    expect.objectContaining({
+      member_id: 'senato:10001',
+    }),
+    expect.objectContaining({
+      member_id: 'senato:10002',
+      current_chamber: 'senato',
+    }),
+  ]);
+  expect(search.items).not.toHaveProperty('2.current_chamber');
+  expect(search.items).not.toHaveProperty('2.current_group');
+  expect(search.items).not.toHaveProperty('3.current_group');
+
+  const detail = expectParity(await runToolContract(getMemberTool, { member_id: 'senato:32' }));
+  expect(detail).toMatchObject({
+    found: true,
+    member_id: 'senato:32',
+    group_adhesions: [
+      { key: 'senato:56', legislature: 19, name: 'Forza Italia Berlusconi Presidente' },
+      { key: 'senato:56', legislature: 19, name: 'Forza Italia - Berlusconi Presidente - PPE' },
+    ],
+  });
+});
+
+it('strips Camera government label date suffixes in linear thread CPU time on adversarial inputs', {
+  timeout: 0,
+}, () => {
+  const shapes: { name: string; build: (size: number) => string }[] = [
+    {
+      name: 'unclosed-open-parens',
+      build: (size) => ' ('.repeat(Math.ceil(size / 2)).slice(0, size),
+    },
+    {
+      name: 'long-digit-run',
+      build: (size) => ` (${'9'.repeat(Math.max(0, size - 2))}`,
+    },
+    {
+      name: 'section-newline',
+      build: (size) => `${'§1 x'.repeat(Math.ceil(size / 4)).slice(0, size)}\ny`,
+    },
+    {
+      name: 'spaces-crlf',
+      build: (size) => '  \r\n'.repeat(Math.ceil(size / 4)).slice(0, size),
+    },
+  ];
+  const baseSize = 5_000;
+  const largerSizes = [20_000, 80_000, 320_000] as const;
+  const iterations = 10;
+  const maxSingleRunUs = 50_000;
+
+  const measureCpuUs = (input: string) => {
+    const start = process.threadCpuUsage();
+    let last: string | undefined;
+    for (let i = 0; i < iterations; i += 1) {
+      last = governmentRole(undefined, input);
+    }
+    const elapsed = process.threadCpuUsage(start);
+    expect(last === undefined || typeof last === 'string').toBe(true);
+    return (elapsed.user + elapsed.system) / iterations;
+  };
+
+  for (const shape of shapes) {
+    // Warm up JIT and regex compilation before timing.
+    governmentRole(undefined, shape.build(baseSize));
+    const baseInput = shape.build(baseSize);
+    for (const size of largerSizes) {
+      const largeInput = shape.build(size);
+      const baseUs = measureCpuUs(baseInput);
+      const largeUs = measureCpuUs(largeInput);
+      expect(largeUs, `${shape.name}@${size} CPU µs`).toBeLessThan(maxSingleRunUs);
+      if (size === 320_000) {
+        const ratio = largeUs / Math.max(baseUs, 10);
+        expect(
+          ratio,
+          `${shape.name} 64x ratio (${baseUs.toFixed(1)}us -> ${largeUs.toFixed(1)}us)`,
+        ).toBeLessThan(256);
+      }
+    }
+  }
+});
+
+it('caps Senate multi-word member queries within the GET URL budget and enforces dropped terms client-side (#32)', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-06T12:00:00Z'));
+  const groupUri = `${senate}gruppo/33`;
+  const trueMatch1 = {
+    uri: `${senate}senatore/32001`,
+    last: 'alberti casellati',
+    first: 'maria elisabetta',
+    given: 'Maria Elisabetta',
+    surname: 'Alberti Casellati',
+  };
+  const trueMatch2 = {
+    uri: `${senate}senatore/32002`,
+    last: 'alberti casellati rossi',
+    first: 'anna maria elisabetta giovanna',
+    given: 'Anna Maria Elisabetta Giovanna',
+    surname: 'Alberti Casellati Rossi',
+  };
+  const trueMatch3 = {
+    uri: `${senate}senatore/32099`,
+    last: 'alberti casellati rossi',
+    first: 'paola maria elisabetta giovanna',
+    given: 'Paola Maria Elisabetta Giovanna',
+    surname: 'Alberti Casellati Rossi',
+  };
+  // 26 decoys sorted between trueMatch2 and trueMatch3 that satisfy the longest SPARQL prefilters
+  // ("casellati", "elisabetta", "giovanna") while omitting the shorter dropped term "maria".
+  const decoys = Array.from({ length: 26 }, (_, i) => ({
+    uri: `${senate}senatore/${32010 + i}`,
+    last: 'alberti casellati rossi',
+    first: `elisabetta giovanna ${String(i).padStart(2, '0')}`,
+    given: `Elisabetta Giovanna ${String(i).padStart(2, '0')}`,
+    surname: 'Alberti Casellati Rossi',
+  }));
+  const allRows = [trueMatch1, trueMatch2, ...decoys, trueMatch3];
+  const candidateRows = (query: string, pool: readonly (typeof trueMatch1)[]) => {
+    // Emulate SPARQL CONTAINS prefilter terms present in the query, plus keyset continuation.
+    const containsMatches = [...query.matchAll(/CONTAINS\([^,]+,\s*"([^"]+)"\)/gu)].map(
+      (m) => m[1]!,
+    );
+    const filtered = pool.filter((entry) => {
+      const full = `${entry.first} ${entry.last}`;
+      return containsMatches.every((word) => full.includes(word));
+    });
+    const uriMatch = /\?u>"([^"]+)"/u.exec(query)?.[1];
+    const startIndex = uriMatch ? filtered.findIndex((entry) => entry.uri === uriMatch) + 1 : 0;
+    return filtered.slice(startIndex, startIndex + 25).map((entry) => ({
+      p: uri(entry.uri),
+      l: literal(entry.last),
+      f: literal(entry.first),
+      u: literal(entry.uri),
+    }));
+  };
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    if (senateGetUrlLength(query) > senateGetUrlMaxBytes)
+      return new Response(null, { status: 403 });
+    if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+    if (query.includes('STRENDS(STR(?org), "/33")')) return [{ org: uri(groupUri) }];
+    if (query.includes('SELECT ?p ?l ?f ?u')) {
+      return candidateRows(query, allRows);
+    }
+    if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
+    const selected = allRows.filter((entry) => query.includes(`<${entry.uri}>`));
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return selected.map((entry) => ({
+        person: uri(entry.uri),
+        given: literal(entry.given),
+        surname: literal(entry.surname),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return selected.map((entry) => ({
+        person: uri(entry.uri),
+        mandate: uri(`${senate}mandato/S_19_${entry.uri.split('/').at(-1)}_1`),
+        term: literal('19'),
+        start: literal('2022-10-13'),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?org'))
+      return selected.map((entry) => ({
+        person: uri(entry.uri),
+        org: uri(groupUri),
+        term: literal('19'),
+        name: literal('Forza Italia'),
+        start: literal('2022-10-18'),
+      }));
+    throw new Error(`Unexpected Senate multi-word request ${query}`);
+  });
+
+  // 4-word query + group_id + legislature + current + cursor continuation
+  const fourWordArgs = {
+    chamber: 'senato' as const,
+    group_id: 'senato:33',
+    legislature: 19,
+    current: true,
+    query: 'Maria Elisabetta Alberti Casellati',
+    limit: 1,
+  };
+  const fourPage1 = expectParity(await runToolContract(searchMembersTool, fourWordArgs));
+  expect(fourPage1).toMatchObject({
+    items: [{ member_id: 'senato:32001' }],
+    next_cursor: expect.any(String),
+  });
+  const fourPage2 = expectParity(
+    await runToolContract(searchMembersTool, { ...fourWordArgs, cursor: continuation(fourPage1) }),
+  );
+  expect(fourPage2).toMatchObject({
+    items: [{ member_id: 'senato:32002' }],
+    next_cursor: expect.any(String),
+  });
+
+  // 6-word query + group_id + legislature + current + cursor continuation across decoys
+  const sixWordArgs = {
+    chamber: 'senato' as const,
+    group_id: 'senato:33',
+    legislature: 19,
+    current: true,
+    query: 'Maria Elisabetta Giovanna Alberti Casellati Rossi',
+    limit: 1,
+  };
+  const sixPage1 = expectParity(await runToolContract(searchMembersTool, sixWordArgs));
+  expect(sixPage1).toMatchObject({
+    items: [{ member_id: 'senato:32002' }],
+    next_cursor: expect.any(String),
+  });
+  const sixPage2 = expectParity(
+    await runToolContract(searchMembersTool, { ...sixWordArgs, cursor: continuation(sixPage1) }),
+  );
+  expect(sixPage2).toMatchObject({
+    items: [{ member_id: 'senato:32099' }],
+    next_cursor: null,
+  });
+
+  expect(requests.length).toBeGreaterThan(0);
+  for (const { query } of requests) {
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+  }
 });

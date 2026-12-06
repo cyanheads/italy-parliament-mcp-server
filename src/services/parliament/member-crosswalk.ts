@@ -2,8 +2,7 @@
 
 import { cameraDeputyPrefix, type MemberId, parseMemberId } from './identifiers.js';
 import type { Notice } from './pagination.js';
-import { referencePrefixes } from './reference-data.js';
-import { type Chamber, select } from './sparql-client.js';
+import { batchSenateQuery, type Chamber, select, sparqlPrefixes } from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 
 export const cameraGraph = 'http://dati.camera.it/ocd/';
@@ -23,6 +22,11 @@ export interface MemberIds {
   senato?: MemberId;
 }
 
+function withMemberPrefixes(query: string): string {
+  const memberPrefixes = sparqlPrefixes(query);
+  return memberPrefixes ? `${memberPrefixes} ${query}` : query;
+}
+
 /** Read member records from a chamber with its native graph and prefixes. */
 export async function memberRows(
   chamber: Chamber,
@@ -30,11 +34,20 @@ export async function memberRows(
   signal: AbortSignal,
   ttlMs = memberTtlMs,
 ) {
-  const memberPrefixes = referencePrefixes
-    .filter(({ prefix }) => query.includes(`${prefix}:`))
-    .map(({ prefix, namespace }) => `PREFIX ${prefix}: <${namespace}>`)
-    .join('\n');
-  return (await select(chamber, `${memberPrefixes} ${query}`, signal, { ttlMs })).rows;
+  return (await select(chamber, withMemberPrefixes(query), signal, { ttlMs })).rows;
+}
+
+/** Batch a Senate member query so every serialized GET URL stays within the gateway ceiling. */
+export async function senateMemberRows<T>(
+  items: readonly T[],
+  build: (batch: readonly T[]) => string,
+  signal: AbortSignal,
+  ttlMs = memberTtlMs,
+) {
+  const batches = batchSenateQuery(items, (batch) => withMemberPrefixes(build(batch)));
+  return (
+    await Promise.all(batches.map(({ query }) => select('senato', query, signal, { ttlMs })))
+  ).flatMap(({ rows }) => rows);
 }
 
 /** Produce a Camera VALUES set from normalized member IRIs. */
@@ -47,7 +60,7 @@ export function senateMembers(ids: readonly MemberId[]): string {
   return `FILTER(?person IN (${ids.map(({ uri }) => `<${uri}>`).join(', ')}))`;
 }
 
-/** Bound the identity sets sent in Senate GET queries. */
+/** Bound the identity sets sent in Camera hydration queries. */
 export function memberBatches(ids: readonly MemberId[]): MemberId[][] {
   const batches: MemberId[][] = [];
   for (let start = 0; start < ids.length; start += memberBatchSize) {
@@ -97,17 +110,12 @@ async function verifySenators(
     ids.map(({ key }) => [key, { people: new Map(), notices: [] }]),
   );
   if (!ids.length) return links;
-  const rows = (
-    await Promise.all(
-      memberBatches(ids).map((batch) =>
-        memberRows(
-          'senato',
-          `SELECT DISTINCT ?person ?mandate ?target WHERE { ${crosswalkPattern} ${senateMembers(batch)} }`,
-          signal,
-        ),
-      ),
-    )
-  ).flat();
+  const rows = await senateMemberRows(
+    ids,
+    (batch) =>
+      `SELECT DISTINCT ?person ?mandate ?target WHERE { ${crosswalkPattern} ${senateMembers(batch)} }`,
+    signal,
+  );
   const targets = new Map<string, string>();
   for (const row of rows) {
     const target = row.target?.value;
@@ -201,14 +209,12 @@ export async function senateCounterparts(
   signal: AbortSignal,
 ): Promise<Map<string, Counterpart>> {
   if (!ids.length) return new Map();
-  const targetPattern = `^https?://dati[.]camera[.]it/ocd/deputato[.]rdf/d(${ids.map(({ id }) => id.replace(/^pr/u, 'r')).join('|')})_`;
-  const candidates = await memberRows(
-    'senato',
-    `SELECT DISTINCT ?person ?target WHERE {
-      ?person osr:mandato ?mandate . ?mandate owl:sameAs ?target .
-      FILTER(STRSTARTS(STR(?mandate), ${rdfLiteral(cameraMandatePrefix)}))
-      FILTER(REGEX(STR(?target), ${rdfLiteral(targetPattern)}))
-    }`,
+  const candidates = await senateMemberRows(
+    ids,
+    (batch) => {
+      const targetPattern = `^https?://dati[.]camera[.]it/ocd/deputato[.]rdf/d(${batch.map(({ id }) => id.replace(/^pr/u, 'r')).join('|')})_`;
+      return `SELECT DISTINCT ?person ?target WHERE { ?person osr:mandato ?mandate . ?mandate owl:sameAs ?target . FILTER(STRSTARTS(STR(?mandate), ${rdfLiteral(cameraMandatePrefix)})) FILTER(REGEX(STR(?target), ${rdfLiteral(targetPattern)})) }`;
+    },
     signal,
   );
   const byCamera = new Map<string, Map<string, MemberId>>();
