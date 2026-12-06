@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.3](changelog/0.2.x/0.2.3.md) — 2026-12-06
+
+Bound curated Senate GET queries under the gateway URL limit, fix case-insensitive bill matching and multi-iter/multi-bill handling, and restore missing referral, sitting, role, and group fields.
+
 ## [0.2.2](changelog/0.2.x/0.2.2.md) — 2026-12-05
 
 Expand bill initiative filtering to all five constitutional categories and return votes linked to multiple bills.
