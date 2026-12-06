@@ -4,6 +4,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { searchQuestionsTool } from '@/mcp-server/tools/definitions/search-questions.tool.js';
+import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
 import {
   camera,
   continuation,
@@ -690,3 +691,47 @@ it.each([false, true])(
     expect(details.some(({ chamber }) => chamber === 'senato')).toBe(failure);
   },
 );
+
+it('batches long Senate oversight-act IDs within the 1,900-byte GET URL budget', async () => {
+  const ids = Array.from(
+    { length: 12 },
+    (_, index) =>
+      `sindacato_ispettivo_legislatura_19_commissione_permanente_atto_numero_000000000000000000000000${99 - index}`,
+  );
+  const act = (id: string) => `${senate}sindacatoispettivo/${id}`;
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('senato');
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+    if (query.includes('SELECT DISTINCT ?act ?number')) {
+      return ids.map((id) => ({
+        act: uri(act(id)),
+        number: literal(`4-${id.slice(-2)}`),
+        kind: literal('Interrogazione'),
+        term: literal('19'),
+        day: literal('2026-09-09'),
+      }));
+    }
+    return ids
+      .filter((id) => query.includes(`<${act(id)}>`))
+      .map((id) =>
+        query.includes('SELECT DISTINCT ?act ?sig')
+          ? {
+              act: uri(act(id)),
+              sig: uri(`${senate}iniziativa/INIZ-SINDISP-${id}-1`),
+              person: uri(`${senate}senatore/4512`),
+              name: literal('Ada Rossi'),
+            }
+          : {
+              act: uri(act(id)),
+              p: uri('http://www.w3.org/2000/01/rdf-schema#label'),
+              value: literal(`Titolo ${id.slice(-2)}`),
+            },
+      );
+  });
+  const result = expectParity(
+    await runToolContract(searchQuestionsTool, { chamber: 'senato', legislature: 19, limit: 12 }),
+  );
+  expect(result.items).toHaveLength(12);
+  const signerCalls = requests.filter(({ query }) => query.includes('SELECT DISTINCT ?act ?sig'));
+  expect(signerCalls.length).toBeGreaterThanOrEqual(2);
+});

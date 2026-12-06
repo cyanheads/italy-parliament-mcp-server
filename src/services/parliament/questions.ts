@@ -16,6 +16,7 @@ import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from 
 import type { questionInput, questionRow } from './question-schema.js';
 import { legislatures } from './reference-data.js';
 import {
+  batchByChamber,
   type Chamber,
   chamberSchema,
   encodePublishedLinkSpaces,
@@ -31,6 +32,7 @@ type Input = z.infer<typeof questionInput>;
 type Act = z.infer<typeof questionRow>;
 type Row = Record<string, RdfTerm>;
 const toolName = 'itparl_search_questions';
+const senateRootPrefixes = 'PREFIX osr:<http://dati.senato.it/osr/>';
 const senatePrefixes =
   'PREFIX osr:<http://dati.senato.it/osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>';
 const prefixes =
@@ -181,9 +183,10 @@ async function getPage(
   signal: AbortSignal,
 ) {
   const pattern = criteria(chamber, input, member);
+  const queryPrefixes = chamber === 'senato' ? senateRootPrefixes : prefixes;
   const result = await select(
     chamber,
-    `${prefixes} SELECT DISTINCT ?act ?number ?kind ?term ?day ${dataset(chamber)} WHERE { ${pattern} ${afterFilter(after)} } ORDER BY DESC(?day) DESC(STR(?act)) LIMIT ${limit}`,
+    `${queryPrefixes} SELECT DISTINCT ?act ?number ?kind ?term ?day ${dataset(chamber)} WHERE { ${pattern} ${afterFilter(after)} } ORDER BY DESC(?day) DESC(STR(?act)) LIMIT ${limit}`,
     signal,
   );
   return result.rows.map((row) => rootAct(chamber, row));
@@ -201,9 +204,10 @@ async function typeCoverage(
     completed.map(async ({ chamber, value }) => {
       if (value.length) return { chamber, present: true };
       try {
+        const queryPrefixes = chamber === 'senato' ? senateRootPrefixes : prefixes;
         const { rows } = await select(
           chamber,
-          `${prefixes} SELECT ?act ${dataset(chamber)} WHERE { ${actPattern[chamber]} . ${legislatureFilter(chamber, legislature)} FILTER(isLiteral(?kind)) ${typeFilter(type)} } LIMIT 1`,
+          `${queryPrefixes} SELECT ?act ${dataset(chamber)} WHERE { ${actPattern[chamber]} . ${legislatureFilter(chamber, legislature)} FILTER(isLiteral(?kind)) ${typeFilter(type)} } LIMIT 1`,
           signal,
           { timeoutMs: vocabularyTimeoutMs },
         );
@@ -228,36 +232,45 @@ async function typeCoverage(
   return undefined;
 }
 
+function senateHydrateQueries(batch: readonly QuestionRoot[]) {
+  const ids = batch.map(({ position }) => iri('senato', position.id));
+  const matches = `FILTER(${ids.map((id) => `?act=${id}`).join(' || ')})`;
+  return {
+    recordQuery: `${senatePrefixes} SELECT DISTINCT ?act ?p ?value WHERE { ?act ?p ?value . ${matches} FILTER(?p=rdfs:label || ?p=osr:esito || ?p=osr:URLTesto) }`,
+    signerQuery: `${senatePrefixes} SELECT DISTINCT ?act ?sig ?person ?name WHERE { ?act osr:iniziativa ?sig . ${matches} OPTIONAL { ?sig osr:senatore ?person } OPTIONAL { ?sig osr:presentatore ?name } }`,
+  };
+}
+
+function hydrateQueries(
+  chamber: Chamber,
+  batch: readonly QuestionRoot[],
+): { recordQuery: string; signerQuery: string; officeQuery?: string } {
+  if (chamber === 'senato') return senateHydrateQueries(batch);
+  const ids = batch.map(({ position }) => iri(chamber, position.id));
+  const matches = `VALUES ?act { ${ids.join(' ')} }`;
+  const from = dataset(chamber);
+  // Query the few record properties needed by the tool separately from signatories and offices.
+  return {
+    recordQuery: `${prefixes} SELECT DISTINCT ?act ?title ?done ?relation ?reference ?creator ${from} WHERE { ${matches} { { ?act dc:title ?title } UNION { ?act ocd:concluso ?done } UNION { ?act dc:relation ?relation } UNION { ?act dcterms:isReferencedBy ?reference } UNION { ?act dc:creator ?creator } } }`,
+    signerQuery: `${prefixes} SELECT DISTINCT ?act ?p ?person ?first ?last ${from} WHERE { ${matches} VALUES ?p { ocd:primo_firmatario ocd:altro_firmatario } ?act ?p ?person . OPTIONAL { ?person foaf:firstName ?first; foaf:surname ?last } }`,
+    officeQuery: `${prefixes} SELECT DISTINCT ?act ?office ?name ${from} WHERE { ${matches} ?act ocd:destinatario ?office . OPTIONAL { ?office rdfs:label ?name } }`,
+  };
+}
+
 async function hydrate(chamber: Chamber, roots: QuestionRoot[], signal: AbortSignal) {
-  // Senate sends these queries over GET. Camera sends them in a POST body.
-  const batchSize = chamber === 'senato' ? 10 : 20;
-  const detailPrefixes = chamber === 'senato' ? senatePrefixes : prefixes;
-  for (let start = 0; start < roots.length; start += batchSize) {
-    const batch = roots.slice(start, start + batchSize);
-    const ids = batch.map(({ position }) => iri(chamber, position.id));
-    const matches =
-      chamber === 'camera'
-        ? `VALUES ?act { ${ids.join(' ')} }`
-        : `FILTER(${ids.map((id) => `?act=${id}`).join(' || ')})`;
-    // Query the few record properties needed by the tool separately from signatories and offices.
-    const recordQuery =
-      chamber === 'camera'
-        ? `SELECT DISTINCT ?act ?title ?done ?relation ?reference ?creator ${dataset(chamber)} WHERE { ${matches} { { ?act dc:title ?title } UNION { ?act ocd:concluso ?done } UNION { ?act dc:relation ?relation } UNION { ?act dcterms:isReferencedBy ?reference } UNION { ?act dc:creator ?creator } } }`
-        : `SELECT DISTINCT ?act ?p ?value WHERE { ?act ?p ?value . ${matches} FILTER(?p=rdfs:label || ?p=osr:esito || ?p=osr:URLTesto) }`;
-    const signerQuery =
-      chamber === 'camera'
-        ? `SELECT DISTINCT ?act ?p ?person ?first ?last ${dataset(chamber)} WHERE { ${matches} VALUES ?p { ocd:primo_firmatario ocd:altro_firmatario } ?act ?p ?person . OPTIONAL { ?person foaf:firstName ?first; foaf:surname ?last } }`
-        : `SELECT DISTINCT ?act ?sig ?person ?name WHERE { ?act osr:iniziativa ?sig . ${matches} OPTIONAL { ?sig osr:senatore ?person } OPTIONAL { ?sig osr:presentatore ?name } }`;
+  // Senate sends these queries over GET (bounded by URL length). Camera sends them in a POST body.
+  const batches = batchByChamber(
+    chamber,
+    roots,
+    20,
+    (batch) => senateHydrateQueries(batch).signerQuery,
+  );
+  for (const batch of batches) {
+    const { recordQuery, signerQuery, officeQuery } = hydrateQueries(chamber, batch);
     const [records, signers, offices] = await Promise.all([
-      select(chamber, `${detailPrefixes} ${recordQuery}`, signal),
-      select(chamber, `${detailPrefixes} ${signerQuery}`, signal),
-      chamber === 'camera'
-        ? select(
-            chamber,
-            `${prefixes} SELECT DISTINCT ?act ?office ?name ${dataset(chamber)} WHERE { ${matches} ?act ocd:destinatario ?office . OPTIONAL { ?office rdfs:label ?name } }`,
-            signal,
-          )
-        : undefined,
+      select(chamber, recordQuery, signal),
+      select(chamber, signerQuery, signal),
+      officeQuery ? select(chamber, officeQuery, signal) : undefined,
     ]);
     if (
       chamber === 'camera' &&
@@ -348,9 +361,10 @@ export async function countSignedQuestions(ids: MemberIds, term: Legislature, si
       .filter((id): id is MemberId => !!id && eligible(id.chamber, term))
       .map(async (member) => {
         const chamber = member.chamber;
+        const queryPrefixes = chamber === 'senato' ? senateRootPrefixes : prefixes;
         const { rows } = await select(
           chamber,
-          `${prefixes} SELECT (COUNT(DISTINCT ?act) AS ?count) ${dataset(chamber)} WHERE { ${criteria(chamber, { legislature: term }, member)} }`,
+          `${queryPrefixes} SELECT (COUNT(DISTINCT ?act) AS ?count) ${dataset(chamber)} WHERE { ${criteria(chamber, { legislature: term }, member)} }`,
           signal,
         );
         const count = Number(rows[0]?.count?.value);
