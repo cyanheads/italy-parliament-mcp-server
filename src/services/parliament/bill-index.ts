@@ -162,21 +162,15 @@ function cursorStart(cursor: string, filters: BillFilters, selectedTerm: Legisla
   );
 }
 
-function phaseChunks(uris: Iterable<string>, term: Legislature) {
-  const batches: string[][] = [];
-  let keys: string[] = [];
+function cameraPhaseKeys(uris: Iterable<string>, term: Legislature): string[] {
+  const keys = new Set<string>();
   for (const uri of uris) {
     const phase = parseBillKey(uri);
     if (phase.chamber !== 'camera' || phase.legislature !== term || !phase.number)
       invalidBillData('camera');
-    keys.push(`C.${phase.number}`);
-    if (keys.length === 35) {
-      batches.push(keys);
-      keys = [];
-    }
+    keys.add(`C.${phase.number}`);
   }
-  if (keys.length) batches.push(keys);
-  return batches;
+  return [...keys];
 }
 
 function iterLaw(phases: readonly (BillPhase & { laws?: EnactedLaw[] })[]) {
@@ -245,7 +239,8 @@ async function searchModernIndex(
     ids.camera ? cameraSignedBills(ids.camera, legislature, signal) : new Map<string, boolean>(),
   ]);
   const pages = [...senate];
-  for (const cameraPhases of phaseChunks(camera.keys(), legislature)) {
+  const cameraPhases = cameraPhaseKeys(camera.keys(), legislature);
+  if (cameraPhases.length) {
     pages.push(
       ...(await searchSenateBills(legislature, filters, { cameraPhases }, after, limit, signal)),
     );
@@ -460,6 +455,12 @@ export async function lookupBill(
         verifyLegislature(iter.term);
         const phases = (await readSenateIters([iter.uri], iter.term, signal)).get(iter.uri);
         if (!phases?.length) invalidBillData('senato');
+        if (iter.otherIters?.length) {
+          notices.push({
+            code: 'multiple_senate_iters',
+            message: `This phase belongs to multiple Senate iters. The trace follows ${iter.uri}; other matching iters: ${iter.otherIters.join(', ')}.`,
+          });
+        }
         return {
           key,
           sources,
@@ -518,12 +519,15 @@ async function hydrateBill(identity: BillIdentity, signal: AbortSignal) {
     iter_id ? hydrateSenateBills(phases, signal) : new Map<string, BillPhase>(),
     readCameraDetails(),
   ]);
+  const cameraByKey = new Map([...cameraDetails.values()].map((detail) => [detail.key, detail]));
   const hydrated = phases.map((phase) => {
-    if (!iter_id) return cameraDetails.get(phase.uri) ?? invalidBillData('camera');
+    if (!iter_id)
+      return (
+        cameraDetails.get(phase.uri) ?? cameraByKey.get(phase.key) ?? invalidBillData('camera')
+      );
     const indexed = senateDetails.get(phase.uri) ?? invalidBillData('senato');
-    const cameraUri = phase.chamber === 'camera' ? parseBillKey(phase.key).uri : undefined;
-    if (!cameraUri) return indexed;
-    const local = cameraDetails.get(cameraUri);
+    if (phase.chamber !== 'camera') return indexed;
+    const local = cameraByKey.get(phase.key);
     if (!local) {
       notices.push({
         code: 'camera_phase_unpublished',
@@ -633,18 +637,28 @@ export async function countSignedBills(
     if (first !== undefined) counts.set(root, counts.get(root) === true || first);
   }
   if (modernTerm(term)) {
+    const cameraByKey = new Map<string, boolean>();
+    for (const [uri, first] of camera) {
+      const parsed = parseBillKey(uri);
+      if (parsed.chamber !== 'camera' || parsed.legislature !== term || !parsed.key)
+        invalidBillData('camera');
+      cameraByKey.set(parsed.key, cameraByKey.get(parsed.key) === true || first);
+    }
     const linked = new Set<string>();
-    for (const cameraPhases of phaseChunks(camera.keys(), term)) {
+    const cameraPhases = cameraPhaseKeys(camera.keys(), term);
+    if (cameraPhases.length) {
       for (const { root, phase } of await senateSignedBills(term, { cameraPhases }, signal)) {
-        const uri = parseBillKey(`${term}:${phase}`).uri;
-        if (!uri || !camera.has(uri)) invalidBillData('senato');
-        counts.set(root, counts.get(root) === true || camera.get(uri) === true);
-        linked.add(uri);
+        const key = parseBillKey(`${term}:${phase}`).key;
+        if (!key || !cameraByKey.has(key)) invalidBillData('senato');
+        counts.set(root, counts.get(root) === true || cameraByKey.get(key) === true);
+        linked.add(key);
       }
     }
-    for (const uri of linked) camera.delete(uri);
+    for (const key of linked) cameraByKey.delete(key);
+    for (const [key, first] of cameraByKey) counts.set(key, first);
+  } else {
+    for (const [uri, first] of camera) counts.set(uri, first);
   }
-  for (const [uri, first] of camera) counts.set(uri, first);
   const first_signatory = [...counts.values()].filter(Boolean).length;
   return { first_signatory, co_signatory: counts.size - first_signatory };
 }

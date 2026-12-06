@@ -18,6 +18,7 @@ import type { BillPhase } from './bill-schema.js';
 import { cameraText } from './camera-text.js';
 import {
   cameraBillNumberPattern,
+  cameraBillUriVariants,
   cameraDeputyPrefix,
   cameraLegislatureUri,
   type Legislature,
@@ -195,11 +196,15 @@ export async function searchCameraBills(
 /** Read published summary fields for a batch selected by the Camera root query. */
 export async function readCameraBills(keys: readonly string[], signal: AbortSignal) {
   if (keys.length === 0) return new Map<string, BillPhase>();
-  const values = keys.map((key) => {
-    const uri = parseBillKey(key).uri;
-    if (uri?.startsWith(cameraActPrefix)) return `<${uri}>`;
-    return invalidBillData('camera');
-  });
+  const values = [
+    ...new Set(
+      keys.flatMap((key) => {
+        const uri = parseBillKey(key).uri;
+        if (!uri?.startsWith(cameraActPrefix)) invalidBillData('camera');
+        return cameraBillUriVariants(uri).map((variant) => `<${variant}>`);
+      }),
+    ),
+  ];
   const { rows } = await cameraSelect(
     columns,
     `VALUES ?root { ${values.join(' ')} } ${base} ${fields}`,

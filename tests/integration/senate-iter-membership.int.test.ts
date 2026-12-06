@@ -8,6 +8,7 @@ import {
   resolveSenateIter,
   senateSignedBills,
 } from '@/services/parliament/senate-bills.js';
+import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
 import {
   expectParity,
   installSparqlFixture,
@@ -114,4 +115,58 @@ it('resolves the owning iter by phase key or URI and attributes signatures to it
   await expect(senateSignedBills(19, { cameraPhases: ['C.3174'] }, signal)).resolves.toEqual([
     { root: own, phase: 'C.3174' },
   ]);
+});
+
+it('selects the numerically lowest iter when a phase is shared by multiple Senate iters and rejects conflicting terms', async () => {
+  const shared = [
+    `${senate}iterDdl/53107`,
+    `${senate}iterDdl/52019`,
+    `${senate}iterDdl/9999`,
+    `${senate}iterDdl/52731`,
+  ];
+  const requests = installSparqlFixture((query) => {
+    if (query.includes('s.427-731-888-891-b')) {
+      return shared.map((root) => ({ root: uri(root), term: literal('19') }));
+    }
+    if (query.includes('s.9999')) {
+      return [
+        { root: uri(`${senate}iterDdl/52019`), term: literal('19') },
+        { root: uri(`${senate}iterDdl/52731`), term: literal('18') },
+      ];
+    }
+    return [];
+  });
+  const signal = AbortSignal.timeout(1000);
+  await expect(
+    resolveSenateIter({ term: 19, phase: 'S.427-731-888-891-B' }, signal),
+  ).resolves.toEqual({
+    uri: `${senate}iterDdl/9999`,
+    term: 19,
+    otherIters: [`${senate}iterDdl/52019`, `${senate}iterDdl/52731`, `${senate}iterDdl/53107`],
+  });
+  expect(requests.some(({ query }) => query.includes('LIMIT 2'))).toBe(false);
+  expect(requests.every(({ query }) => senateGetUrlLength(query) <= senateGetUrlMaxBytes)).toBe(
+    true,
+  );
+  await expect(resolveSenateIter({ term: 19, phase: 'S.9999' }, signal)).rejects.toMatchObject({
+    data: { reason: 'upstream_invalid_response', chamber: 'senato' },
+  });
+});
+
+it('batches large cameraPhases lists in senateSignedBills within the Senate GET URL budget', async () => {
+  const cameraPhases = Array.from({ length: 90 }, (_, i) => `C.${1900 + i}-bis-b`);
+  const requests = installSparqlFixture((query) => {
+    const matched = cameraPhases.filter((phase) => query.includes(`"${phase.toLowerCase()}"`));
+    return matched.map((phase, index) => ({
+      root: uri(`${senate}iterDdl/${55000 + index}`),
+      key: literal(phase.replace('-bis-b', '-BIS-B')),
+    }));
+  });
+  const signal = AbortSignal.timeout(1000);
+  const rows = await senateSignedBills(19, { cameraPhases }, signal);
+  expect(rows).toHaveLength(90);
+  expect(requests.length).toBeGreaterThan(1);
+  expect(requests.every(({ query }) => senateGetUrlLength(query) <= senateGetUrlMaxBytes)).toBe(
+    true,
+  );
 });
