@@ -33,6 +33,7 @@ import {
 import {
   type BillPhase,
   combineCounts,
+  compareVoteRoots,
   invalidVoteData,
   normalizedOutcome,
   summarizeVotes,
@@ -91,20 +92,20 @@ function invalid(field: string, message: string) {
 
 function parsePhase(key: string): BillPhase & { legislature: Legislature } {
   const phase = parseBillKey(key);
-  if (phase.key !== key || phase.number === undefined || phase.legislature === undefined)
+  if (
+    !phase.key ||
+    phase.key.toLowerCase() !== key.toLowerCase() ||
+    phase.number === undefined ||
+    phase.legislature === undefined
+  )
     throw invalid('bill_key', 'Use a canonical bill key such as 19:C.3189.');
   return {
-    key,
+    key: phase.key,
     number: phase.number,
     chamber: phase.chamber,
     legislature: phase.legislature,
     ...(phase.uri ? { uri: phase.uri } : {}),
   };
-}
-
-function compareRoots(left: VoteRoot, right: VoteRoot) {
-  if (left.date !== right.date) return left.date > right.date ? -1 : 1;
-  return left.key === right.key ? 0 : left.key > right.key ? -1 : 1;
 }
 
 function validateTerm(term: Legislature) {
@@ -212,7 +213,7 @@ async function loadVotePage(
   for (;;) {
     const page = mergePages(
       contributors.map(({ value }) => value.roots),
-      compareRoots,
+      compareVoteRoots,
       limit,
     );
     const resolved = await readChambers(
@@ -334,7 +335,7 @@ export async function searchVotes(
       next_cursor: null,
       legislature_applied: term,
       notices: [...notices, historicalCoverage],
-      sources: sourcesFor(selected),
+      sources: [],
       ...(requested ? { summary: combineCounts([]) } : {}),
     };
   }

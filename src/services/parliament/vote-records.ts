@@ -2,6 +2,7 @@
 
 import { cameraText } from './camera-text.js';
 import {
+  compareBillPhaseKey,
   isoDate,
   type MemberId,
   parseBillKey,
@@ -9,11 +10,12 @@ import {
   type VoteKey,
 } from './identifiers.js';
 import type { Notice } from './pagination.js';
-import type { Chamber } from './sparql-client.js';
+import { batchByChamber, type Chamber } from './sparql-client.js';
 import {
   type Binding,
   billFromLabel,
   billLinkPattern,
+  buildVoteQuery,
   invalidVoteData,
   kindFlags,
   kindLabelPattern,
@@ -66,22 +68,6 @@ type HydratedVote = {
 
 function existsFlag(value: string | undefined) {
   return value === '1' || value === 'true';
-}
-
-const billKeyParts = /^[^:]+:([CS])\.(\d+)(.*)$/u;
-
-function compareBillPhaseKey(left: string, right: string): number {
-  const a = billKeyParts.exec(left);
-  const b = billKeyParts.exec(right);
-  if (a && b) {
-    const numberDiff = Number(a[2]) - Number(b[2]);
-    if (numberDiff !== 0) return numberDiff;
-    if (a[1] !== b[1]) return a[1] === 'C' ? -1 : 1;
-    const suffixA = a[3] ?? '';
-    const suffixB = b[3] ?? '';
-    if (suffixA !== suffixB) return suffixA < suffixB ? -1 : 1;
-  }
-  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function normalizeVote(
@@ -152,9 +138,13 @@ function normalizeVote(
   }
   const sortedLinks = [...matchingLinks].sort(compareBillPhaseKey);
   const linkBasis = camera ? ('linked' as const) : ('agenda_item' as const);
+  const preferredLower = preferredBills
+    ? new Set([...preferredBills].map((candidate) => candidate.toLowerCase()))
+    : undefined;
   const linked =
-    (preferredBills ? sortedLinks.find((candidate) => preferredBills.has(candidate)) : undefined) ??
-    sortedLinks[0];
+    (preferredLower
+      ? sortedLinks.find((candidate) => preferredLower.has(candidate.toLowerCase()))
+      : undefined) ?? sortedLinks[0];
   const parsed = (camera ? links.length === 0 : sortedLinks.length === 0)
     ? billFromLabel(chamber, legislature, camera ? description : label)
     : undefined;
@@ -200,22 +190,22 @@ function normalizeVote(
   };
 }
 
+const senateDetailsProjection = `DISTINCT ?v ?label ${senateDetailFields.map((field) => `?${field}`).join(' ')} ?sittingType ?sittingNumber ?sittingDate`;
+const senateOptionalFields = senateDetailFields
+  .filter((field) => field !== 'seduta')
+  .map((field) => `OPTIONAL { ?v osr:${field} ?${field} }`)
+  .join(' ');
+
+function senateDetailsBody(votes: readonly VoteKey[]) {
+  return `?v a osr:Votazione . ${voteSet(votes)} OPTIONAL { ?v rdfs:label ?label } ${senateOptionalFields} OPTIONAL { ?v osr:seduta ?seduta . OPTIONAL { ?seduta a ?sittingType } OPTIONAL { ?seduta osr:numeroSeduta ?sittingNumber } OPTIONAL { ?seduta osr:dataSeduta ?sittingDate } }`;
+}
+
 async function details(chamber: Chamber, votes: readonly VoteKey[], signal: AbortSignal) {
   if (chamber === 'senato') {
     const { rows } = await voteSelect(
       chamber,
-      `DISTINCT ?v ?label ${senateDetailFields.map((field) => `?${field}`).join(' ')} ?sittingType ?sittingNumber ?sittingDate`,
-      `?v a osr:Votazione . ${voteSet(votes)}
-      OPTIONAL { ?v rdfs:label ?label }
-      ${senateDetailFields
-        .filter((field) => field !== 'seduta')
-        .map((field) => `OPTIONAL { ?v osr:${field} ?${field} }`)
-        .join(' ')}
-      OPTIONAL { ?v osr:seduta ?seduta .
-        OPTIONAL { ?seduta a ?sittingType }
-        OPTIONAL { ?seduta osr:numero ?sittingNumber }
-        OPTIONAL { ?seduta osr:dataSeduta ?sittingDate }
-      }`,
+      senateDetailsProjection,
+      senateDetailsBody(votes),
       signal,
     );
     return rows.flatMap((row) => {
@@ -281,7 +271,7 @@ function byVote(chamber: Chamber, requested: ReadonlySet<string>, rows: Binding[
   });
 }
 
-/** Hydrate emitted votes in small batches to stay within the Senate GET URL budget. */
+/** Hydrate emitted votes in batches bounded by the Senate GET URL budget. */
 export async function hydrateVotes(
   chamber: Chamber,
   votes: readonly VoteKey[],
@@ -290,9 +280,10 @@ export async function hydrateVotes(
   preferredBills?: ReadonlySet<string>,
 ): Promise<HydratedVote[]> {
   const results: HydratedVote[] = [];
-  const size = chamber === 'camera' ? 100 : 12;
-  for (let start = 0; start < votes.length; start += size) {
-    const batch = votes.slice(start, start + size);
+  const batches = batchByChamber(chamber, votes, 100, (batch) =>
+    buildVoteQuery('senato', senateDetailsProjection, senateDetailsBody(batch)),
+  );
+  for (const batch of batches) {
     const requested = new Set(batch.map(({ uri }) => uri));
     const [metadata, bills, positions] = await Promise.all([
       details(chamber, batch, signal),

@@ -4,6 +4,7 @@ import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
   billNumberPattern,
   cameraBillNumberPattern,
+  cameraBillUriVariants,
   cameraDeputyPrefix,
   cameraLegislatureUri,
   isoDate,
@@ -11,8 +12,16 @@ import {
   parseVoteKey,
   type VoteKey,
 } from './identifiers.js';
-import { bundledReference, referencePrefixes } from './reference-data.js';
-import { type Chamber, type SelectResult, select } from './sparql-client.js';
+import { bundledReference } from './reference-data.js';
+import {
+  batchSenateQuery,
+  type Chamber,
+  type SelectResult,
+  select,
+  senateGetUrlLength,
+  senateGetUrlMaxBytes,
+  sparqlPrefixes,
+} from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 import { type Position, type PositionCount, type voteKinds, votePositions } from './vote-schema.js';
 
@@ -35,9 +44,9 @@ export const kindFlags = {
   secret: 'votazioneSegreta',
 } as const;
 const kindTerms = {
-  final: 'votazione finale|voto finale',
-  confidence: 'votazione questione di fiducia|questione di fiducia',
-  secret: 'votazione a scrutinio segreto|votazione segreta',
+  final: '(votazione|voto) finale',
+  confidence: 'questione di fiducia',
+  secret: 'votazione (a scrutinio segreto|segreta)',
 } as const;
 export function kindLabelPattern(kinds: readonly VoteKind[]) {
   return `(^|[. :;-])(${kinds.map((kind) => kindTerms[kind]).join('|')})([. :;-]|$)`;
@@ -48,7 +57,7 @@ const cameraPositions = bundledReference.vote_positions.filter((row) => row.cham
 const senatePositions = bundledReference.vote_positions.filter((row) => row.chamber === 'senato');
 const senatePositionTerms = senatePositions
   .map(({ published_position }) => published_position)
-  .join(', ');
+  .join(',');
 
 /** Source positions, normalized against the same vocabulary used by the reference tool. */
 export function positionFromRow(chamber: Chamber, row: Binding) {
@@ -77,6 +86,13 @@ export function counts(totals: ReadonlyMap<Position, number>): PositionCount[] {
   return votePositions.map((position) => ({ position, count: totals.get(position) ?? 0 }));
 }
 
+/** Compile a chamber SPARQL SELECT query with only the prefixes used by its body. */
+export function buildVoteQuery(chamber: Chamber, fields: string, body: string, tail = '') {
+  const graph = chamber === 'camera' ? 'FROM <http://dati.camera.it/ocd/>' : '';
+  const where = chamber === 'camera' ? `WHERE { ${body} }` : `WHERE{${body}}`;
+  return [sparqlPrefixes(body), `SELECT ${fields}`, graph, where, tail].filter(Boolean).join(' ');
+}
+
 /** Use the official named Camera graph and a Senate-compatible projection. */
 export function voteSelect(
   chamber: Chamber,
@@ -85,16 +101,7 @@ export function voteSelect(
   signal: AbortSignal,
   tail = '',
 ) {
-  const graph = chamber === 'camera' ? 'FROM <http://dati.camera.it/ocd/>' : '';
-  const prefixes = referencePrefixes
-    .filter(({ prefix }) => body.includes(`${prefix}:`))
-    .map(({ prefix, namespace }) => `PREFIX ${prefix}: <${namespace}>`)
-    .join('\n');
-  return select(
-    chamber,
-    `${prefixes}\nSELECT ${fields} ${graph} WHERE { ${body} } ${tail}`,
-    signal,
-  );
+  return select(chamber, buildVoteQuery(chamber, fields, body, tail), signal);
 }
 
 export function invalidVoteData(chamber: Chamber) {
@@ -105,7 +112,7 @@ export function invalidVoteData(chamber: Chamber) {
 }
 
 // Require the bill in a recognized description form and a boundary after its number.
-const labelTail = '( *[.]([ ]+|$)| +[-–] +| *$)';
+const labelTail = '( *[.]( +|$)| +[-–] +| *$)';
 const referenceBoundary = '[ ,;:/()–-]';
 const anotherBill = '(DDL +|A[.]?C[.]? *|S[.] *|Disegno di legge n[.]? *)[1-9][0-9]*';
 const committeeTextSuffix = '([-_]A)?';
@@ -127,16 +134,14 @@ function senateLabelPattern(billNumber: string) {
   return `^ *Disegno di legge n[.]? *(${billNumber})${labelTail}`;
 }
 
-function senateBillFilter(phases: readonly BillPhase[], term: number) {
-  const keys = phases.map(({ key }) => rdfLiteral(key.split(':')[1] ?? ''));
+function senateBillFilter(phases: readonly BillPhase[], term: number, hasLabel: boolean) {
+  const keys = phases.map(({ key }) => rdfLiteral((key.split(':')[1] ?? '').toLowerCase()));
   const numbers = phases.filter(({ chamber }) => chamber === 'senato').map(({ number }) => number);
   const title = senateLabelPattern(numbers.join('|'));
   const fallback = numbers.length
-    ? ` || (!BOUND(?phase) && REGEX(STR(?billLabel), ${rdfLiteral(title)}, "i") && !REGEX(STR(?billLabel), ${rdfLiteral(`${title}(.*${referenceBoundary})?${anotherBill}`)}, "i"))`
+    ? `||(!BOUND(?phase)&&REGEX(STR(?l),${rdfLiteral(title)},"i")&&!REGEX(STR(?l),${rdfLiteral(`${title}(.*${referenceBoundary})?${anotherBill}`)},"i"))`
     : '';
-  return `OPTIONAL { ?v osr:oggetto ?agenda . ?agenda osr:relativoA ?bill . ?bill osr:fase ?phase; osr:legislatura ${term} }
-    ${numbers.length ? 'OPTIONAL { ?v rdfs:label ?billLabel }' : ''}
-    FILTER(STR(?phase) IN (${keys.join(', ')})${fallback})`;
+  return `OPTIONAL{?v osr:oggetto ?a.?a osr:relativoA ?b.?b osr:fase ?phase;osr:legislatura ${term}}${numbers.length && !hasLabel ? 'OPTIONAL{?v rdfs:label ?l}' : ''}FILTER(LCASE(STR(?phase)) IN (${keys.join(',')})${fallback})`;
 }
 
 const labelBill = {
@@ -177,14 +182,24 @@ export function billLinkPattern(chamber: Chamber) {
   return billLink[chamber];
 }
 
-function filterBill(chamber: Chamber, phases: readonly BillPhase[], term: number) {
+function filterBill(
+  chamber: Chamber,
+  phases: readonly BillPhase[],
+  term: number,
+  hasLabel: boolean,
+) {
   if (!phases.length) return 'FILTER(false)';
-  if (chamber === 'senato') return senateBillFilter(phases, term);
+  if (chamber === 'senato') return senateBillFilter(phases, term, hasLabel);
   const sameChamber = phases.filter((phase) => phase.chamber === chamber);
   const numbers = sameChamber.map(({ number }) => number).filter((number) => !/-a$/iu.test(number));
-  const choices = phases.flatMap((phase) =>
-    phase.chamber === 'camera' && phase.uri ? [`?linked = <${phase.uri}>`] : [],
-  );
+  const uris = [
+    ...new Set(
+      phases.flatMap((phase) =>
+        phase.chamber === 'camera' && phase.uri ? cameraBillUriVariants(phase.uri) : [],
+      ),
+    ),
+  ];
+  const choices = uris.map((uri) => `?linked = <${uri}>`);
   if (!choices.length && !numbers.length) return 'FILTER(false)';
   const ambiguousLabel = `(.*${referenceBoundary})?${cameraOtherBill}`;
   const ambiguous = cameraLabelPatterns(cameraBillNumberPattern)
@@ -199,15 +214,20 @@ function filterBill(chamber: Chamber, phases: readonly BillPhase[], term: number
 }
 
 /** Generate vote/member joins shared by root paging, counts and rosters. */
-export function memberPattern(chamber: Chamber, senator?: MemberId) {
+export function memberPattern(chamber: Chamber, senator?: MemberId, positionVar = '?published') {
   return chamber === 'camera'
     ? '?ballot ocd:rif_votazione ?v; ocd:rif_deputato ?member; dc:type ?published . OPTIONAL { ?ballot dc:description ?reason }'
-    : `?v ?published ${senator ? `<${senator.uri}>` : '?member'} . FILTER(?published IN (${senatePositionTerms}))`;
+    : `?v ${positionVar} ${senator ? `<${senator.uri}>` : '?member'}.FILTER(${positionVar} IN(${senatePositionTerms}))`;
 }
 
-function selectedMemberPattern(chamber: Chamber, member: MemberId, term: number) {
+function selectedMemberPattern(
+  chamber: Chamber,
+  member: MemberId,
+  term: number,
+  projectPosition = true,
+) {
   return chamber === 'senato'
-    ? memberPattern(chamber, member)
+    ? memberPattern(chamber, member, projectPosition ? '?published' : '?p')
     : `${memberPattern(chamber)} FILTER(?member = <${cameraDeputyPrefix(member)}${term}>)`;
 }
 
@@ -230,33 +250,47 @@ export function normalizedOutcome(value: string) {
   }
 }
 
-function votePattern(chamber: Chamber, filters: VoteFilters, member?: MemberId) {
+function votePattern(
+  chamber: Chamber,
+  filters: VoteFilters,
+  member?: MemberId,
+  projectPosition = false,
+) {
+  const camera = chamber === 'camera';
   const date = (value: string) =>
-    chamber === 'camera' ? String(Number(value.replaceAll('-', ''))) : rdfLiteral(value);
-  const dateValue = chamber === 'camera' ? cameraDateNumber : 'STR(?rawDate)';
+    camera ? String(Number(value.replaceAll('-', ''))) : rdfLiteral(value);
+  const dateValue = camera ? cameraDateNumber : 'STR(?d)';
   const { term, date_from, date_to, outcome, kinds, phases } = filters;
+  const boundedDate = Boolean(date_from || date_to);
   const patterns = [
-    chamber === 'camera'
+    camera
       ? `?v a ocd:votazione; ocd:rif_leg <${cameraLegislatureUri(term)}> . OPTIONAL { ?v dc:date ?rawDate }`
-      : `?v a osr:Votazione; osr:legislatura ${term} . OPTIONAL { ?v osr:seduta ?sitting . ?sitting osr:dataSeduta ?rawDate }`,
+      : boundedDate
+        ? `?v a osr:Votazione;osr:legislatura ${term};osr:seduta ?s.?s osr:dataSeduta ?d.`
+        : `?v a osr:Votazione;osr:legislatura ${term}.OPTIONAL{?v osr:seduta ?s.?s osr:dataSeduta ?d}`,
   ];
-  if (date_from) patterns.push(`FILTER(${dateValue} >= ${date(date_from)})`);
-  if (date_to) patterns.push(`FILTER(${dateValue} <= ${date(date_to)})`);
+  if (!camera && date_from && date_to) {
+    patterns.push(`FILTER(${dateValue}>=${date(date_from)}&&${dateValue}<=${date(date_to)})`);
+  } else {
+    if (date_from) patterns.push(`FILTER(${dateValue} >= ${date(date_from)})`);
+    if (date_to) patterns.push(`FILTER(${dateValue} <= ${date(date_to)})`);
+  }
+  const hasLabel = !camera && Boolean(kinds?.length);
   if (kinds?.length) {
-    if (chamber === 'camera') {
+    if (camera) {
       patterns.push(
         `{ ${kinds.map((kind) => `{ ?v ocd:${kindFlags[kind]} ?flag . FILTER(STR(?flag) = "1" || STR(?flag) = "true") }`).join(' UNION ')} }`,
       );
     } else {
       patterns.push(
-        `?v rdfs:label ?kindLabel . FILTER(REGEX(STR(?kindLabel), ${rdfLiteral(kindLabelPattern(kinds))}, "i"))`,
+        `?v rdfs:label ?l.FILTER(REGEX(STR(?l),${rdfLiteral(kindLabelPattern(kinds))},"i"))`,
       );
     }
   }
   if (outcome) {
     const sourceValues =
       outcome === 'approved' || outcome === 'rejected'
-        ? chamber === 'camera'
+        ? camera
           ? outcome === 'approved'
             ? ['1', 'true']
             : ['0', 'false']
@@ -264,14 +298,76 @@ function votePattern(chamber: Chamber, filters: VoteFilters, member?: MemberId) 
             ? ['approvato']
             : ['respinto']
         : [outcome];
-    const property = chamber === 'camera' ? 'ocd:approvato' : 'osr:esito';
+    const property = camera ? 'ocd:approvato' : 'osr:esito';
     patterns.push(
-      `?v ${property} ?outcome . FILTER(STR(?outcome) IN (${sourceValues.map(rdfLiteral).join(', ')}))`,
+      camera
+        ? `?v ${property} ?o . FILTER(STR(?o) IN (${sourceValues.map(rdfLiteral).join(', ')}))`
+        : `?v ${property} ?o.FILTER(STR(?o) IN (${sourceValues.map(rdfLiteral).join(',')}))`,
     );
   }
-  if (phases) patterns.push(filterBill(chamber, phases, term));
-  if (member) patterns.push(selectedMemberPattern(chamber, member, term));
-  return patterns.join('\n');
+  if (phases) patterns.push(filterBill(chamber, phases, term, hasLabel));
+  if (member) patterns.push(selectedMemberPattern(chamber, member, term, projectPosition));
+  return patterns.join(camera ? '\n' : ' ');
+}
+
+function buildVoteRootsQuery(
+  chamber: Chamber,
+  filters: VoteFilters,
+  limit: number,
+  after: VoteRoot | undefined,
+  member: MemberId | undefined,
+) {
+  const camera = chamber === 'camera';
+  const body = votePattern(chamber, filters, member, false);
+  const boundedDate = Boolean(filters.date_from || filters.date_to);
+  const sortDate = camera
+    ? 'COALESCE(STR(?rawDate), "")'
+    : boundedDate
+      ? 'STR(?d)'
+      : 'COALESCE(STR(?d),"")';
+  const afterDate = camera
+    ? String(Number(after?.date.replaceAll('-', '') ?? ''))
+    : rdfLiteral(after?.date ?? '');
+  const afterVote = after && parseVoteKey(after.key);
+  const keyTie =
+    afterVote?.chamber === chamber
+      ? `STR(?v) < ${rdfLiteral(afterVote.uri)}`
+      : camera
+        ? 'true'
+        : 'false';
+  // At a date tie the two qualified key ranges are disjoint, with Senate keys first.
+  const continuation = !after
+    ? ''
+    : camera
+      ? `FILTER(COALESCE(${cameraDateNumber}, 0) < ${afterDate} || (COALESCE(${cameraDateNumber}, 0) = ${afterDate} && ${keyTie}))`
+      : boundedDate
+        ? `FILTER(STR(?d)<${afterDate}||(STR(?d)=${afterDate}&&${keyTie}))`
+        : after.date === ''
+          ? `FILTER(!BOUND(?d)&&${keyTie})`
+          : `FILTER(!BOUND(?d)||STR(?d)<${afterDate}||(STR(?d)=${afterDate}&&${keyTie}))`;
+  return buildVoteQuery(
+    chamber,
+    `DISTINCT ?v (${sortDate} AS ?orderDate)`,
+    `${body}${continuation ? ` ${continuation}` : ''}`,
+    `ORDER BY DESC(?orderDate) DESC(STR(?v)) LIMIT ${limit}`,
+  );
+}
+
+function parseVoteRoots(chamber: Chamber, term: number, rows: Binding[]): VoteRoot[] {
+  return rows.map((row) => {
+    if (!row.v?.value || row.orderDate?.value === undefined) throw invalidVoteData(chamber);
+    const vote = parseVoteKey(row.v.value);
+    const date = row.orderDate.value ? isoDate(row.orderDate.value) : '';
+    if (vote.chamber !== chamber || vote.legislature !== term || date === undefined)
+      throw invalidVoteData(chamber);
+    return { key: vote.key, date };
+  });
+}
+
+/** Order vote roots by date descending, then chamber-qualified key descending. */
+export function compareVoteRoots(left: VoteRoot, right: VoteRoot): number {
+  if (left.date !== right.date) return left.date > right.date ? -1 : 1;
+  return left.key === right.key ? 0 : left.key > right.key ? -1 : 1;
 }
 
 /** Retrieve distinct roots in descending source keyset order with one lookahead. */
@@ -283,33 +379,25 @@ export async function voteRoots(
   member: MemberId | undefined,
   signal: AbortSignal,
 ): Promise<VoteRoot[]> {
-  const body = votePattern(chamber, filters, member);
-  const sortDate = 'COALESCE(STR(?rawDate), "")';
-  const queryDate = chamber === 'camera' ? `COALESCE(${cameraDateNumber}, 0)` : sortDate;
-  const afterDate =
-    chamber === 'camera'
-      ? String(Number(after?.date.replaceAll('-', '') ?? ''))
-      : rdfLiteral(after?.date ?? '');
-  const afterVote = after && parseVoteKey(after.key);
-  // At a date tie the two qualified key ranges are disjoint, with Senate keys first.
-  const continuation = after
-    ? `FILTER(${queryDate} < ${afterDate} || (${queryDate} = ${afterDate} && ${afterVote?.chamber === chamber ? `STR(?v) < ${rdfLiteral(afterVote.uri)}` : chamber === 'camera' ? 'true' : 'false'}))`
-    : '';
-  const { rows } = await voteSelect(
-    chamber,
-    `DISTINCT ?v (${sortDate} AS ?orderDate)`,
-    `${body} ${continuation}`,
-    signal,
-    `ORDER BY DESC(?orderDate) DESC(STR(?v)) LIMIT ${limit}`,
-  );
-  return rows.map((row) => {
-    if (!row.v?.value || row.orderDate?.value === undefined) throw invalidVoteData(chamber);
-    const vote = parseVoteKey(row.v.value);
-    const date = row.orderDate.value ? isoDate(row.orderDate.value) : '';
-    if (vote.chamber !== chamber || vote.legislature !== filters.term || date === undefined)
-      throw invalidVoteData(chamber);
-    return { key: vote.key, date };
-  });
+  const single = buildVoteRootsQuery(chamber, filters, limit, after, member);
+  if (
+    chamber === 'senato' &&
+    filters.phases &&
+    filters.phases.length > 1 &&
+    senateGetUrlLength(single) > senateGetUrlMaxBytes
+  ) {
+    const batches = batchSenateQuery(filters.phases, (phases) =>
+      buildVoteRootsQuery(chamber, { ...filters, phases }, limit, after, member),
+    );
+    const results = await Promise.all(batches.map(({ query }) => select(chamber, query, signal)));
+    const deduped = new Map<string, VoteRoot>();
+    for (const { rows } of results) {
+      for (const root of parseVoteRoots(chamber, filters.term, rows)) deduped.set(root.key, root);
+    }
+    return [...deduped.values()].sort(compareVoteRoots).slice(0, limit);
+  }
+  const { rows } = await select(chamber, single, signal);
+  return parseVoteRoots(chamber, filters.term, rows);
 }
 
 function normalizedCameraPosition() {
@@ -326,7 +414,7 @@ export async function summarizeVotes(
   member: MemberId,
   signal: AbortSignal,
 ): Promise<PositionCount[]> {
-  const pattern = votePattern(chamber, filters, member);
+  const pattern = votePattern(chamber, filters, member, true);
   const senate = chamber === 'senato';
   // Senate predicates already correspond to distinct normalized positions.
   const group = senate ? '?published' : '?position';
