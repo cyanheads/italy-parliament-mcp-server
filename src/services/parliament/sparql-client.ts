@@ -13,6 +13,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { z } from 'zod';
+import { referencePrefixes } from './reference-data.js';
 import { fetchUpstream, type ParliamentRequest } from './upstream-fetch.js';
 
 export const chamberSchema = z.enum(['camera', 'senato']).describe('Italian Parliament chamber.');
@@ -200,6 +201,87 @@ function storeCached(key: string, json: string, ttlMs: number) {
 }
 
 const jsonMime = 'application/sparql-results+json';
+/** Safe serialized full-URL ceiling for Senate GET requests (gateway rejects past ~2,048 bytes). */
+export const senateGetUrlMaxBytes = 1_900;
+
+/** Exact serialized URL length of a Senate SPARQL GET request. */
+export function senateGetUrlLength(text: string): number {
+  const endpoint = new URL(endpoints.senato);
+  endpoint.search = new URLSearchParams({ query: text, format: jsonMime }).toString();
+  return endpoint.toString().length;
+}
+
+/** Partition items into consecutive batches whose built Senate GET URLs stay within maxBytes. */
+export function batchSenateQuery<T>(
+  items: readonly T[],
+  build: (batch: readonly T[]) => string,
+  maxBytes = senateGetUrlMaxBytes,
+): { items: T[]; query: string }[] {
+  const batches: { items: T[]; query: string }[] = [];
+  let current: T[] = [];
+  let currentQuery = '';
+  for (const item of items) {
+    const candidate = [...current, item];
+    const query = build(candidate);
+    if (current.length > 0 && senateGetUrlLength(query) > maxBytes) {
+      batches.push({ items: current, query: currentQuery });
+      current = [item];
+      currentQuery = build(current);
+    } else {
+      current = candidate;
+      currentQuery = query;
+    }
+  }
+  if (current.length > 0) batches.push({ items: current, query: currentQuery });
+  return batches;
+}
+
+/** Partition items into URL-budgeted GET batches on Senate or fixed-size POST batches on Camera. */
+export function batchByChamber<T>(
+  chamber: Chamber,
+  items: readonly T[],
+  cameraBatchSize: number,
+  buildSenateQuery: (batch: readonly T[]) => string,
+): T[][] {
+  if (chamber === 'senato') {
+    return batchSenateQuery(items, buildSenateQuery).map(({ items: batch }) => batch);
+  }
+  const batches: T[][] = [];
+  for (let start = 0; start < items.length; start += cameraBatchSize) {
+    batches.push(items.slice(start, start + cameraBatchSize));
+  }
+  return batches;
+}
+
+export interface PrefixDeclaration {
+  declaration: string;
+  pattern: RegExp;
+}
+
+/** Pre-compile a SPARQL PREFIX declaration and boundary matcher for repeated query builds. */
+export function prefixDeclaration(prefix: string, namespace: string): PrefixDeclaration {
+  return {
+    declaration: `PREFIX ${prefix}:<${namespace}>`,
+    pattern: new RegExp(`(?<![A-Za-z0-9_:])${prefix}:(?![/])`, 'u'),
+  };
+}
+
+const standardPrefixes: readonly PrefixDeclaration[] = referencePrefixes.map(
+  ({ prefix, namespace }) => prefixDeclaration(prefix, namespace),
+);
+
+/** Emit only the PREFIX declarations referenced in a SPARQL query body. */
+export function sparqlPrefixes(body: string, extra: readonly PrefixDeclaration[] = []): string {
+  const declarations: string[] = [];
+  for (const { pattern, declaration } of standardPrefixes) {
+    if (pattern.test(body)) declarations.push(declaration);
+  }
+  for (const { pattern, declaration } of extra) {
+    if (pattern.test(body)) declarations.push(declaration);
+  }
+  return declarations.join(' ');
+}
+
 const diagnosticMaxBytes = 256;
 export const responseTooLargeRecovery =
   'Use a smaller LIMIT, narrower filters or fewer projected fields. For paginated tools, use a smaller limit and continue with next_cursor.';

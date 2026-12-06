@@ -161,11 +161,57 @@ export function parseBillKey(input: string): BillKey {
     (chamber === 'senato' && !senateBillNumber.test(selectedNumber))
   )
     throw invalidSelector('key');
-  const number =
-    chamber === 'camera' ? (cameraUri?.[2] ?? selectedNumber.toLowerCase()) : selectedNumber;
+  const number = chamber === 'camera' ? selectedNumber.toLowerCase() : selectedNumber;
   if (legislature === undefined) return { chamber, number };
   const key = `${legislature}:${chamber === 'camera' ? 'C.' : 'S.'}${number}`;
   if (chamber === 'senato') return { chamber, legislature, number, key };
   const uri = `http://dati.camera.it/ocd/attocamera.rdf/ac${legislature}_${number}`;
   return { chamber, legislature, number, key, uri };
+}
+
+/** Return per-segment lower/upper suffix variants of a Camera act URI for case-sensitive SPARQL joins. */
+export function cameraBillUriVariants(uri: string): string[] {
+  const match = cameraAct.exec(uri);
+  if (!match?.[1] || !match[2]) return [uri];
+  const prefix = `http://dati.camera.it/ocd/attocamera.rdf/ac${match[1]}_`;
+  const segments = match[2].split('-');
+  const alphaCount = segments.filter(
+    (segment) => segment.toLowerCase() !== segment.toUpperCase(),
+  ).length;
+  if (alphaCount === 0) return [`${prefix}${match[2]}`];
+  if (alphaCount > 4) {
+    return [
+      ...new Set([
+        `${prefix}${match[2].toLowerCase()}`,
+        `${prefix}${match[2].toUpperCase()}`,
+        `${prefix}${match[2]}`,
+      ]),
+    ];
+  }
+  let combinations = [''];
+  for (const [index, segment] of segments.entries()) {
+    const sep = index === 0 ? '' : '-';
+    const lower = segment.toLowerCase();
+    const upper = segment.toUpperCase();
+    const forms = lower === upper ? [segment] : [lower, upper];
+    combinations = combinations.flatMap((head) => forms.map((form) => `${head}${sep}${form}`));
+  }
+  return [...new Set(combinations.map((num) => `${prefix}${num}`))];
+}
+
+const billKeyParts = /^[^:]+:([CS])\.(\d+)(.*)$/u;
+
+/** Order bill phase keys by leading bill number ascending, Camera before Senate, suffix, then key. */
+export function compareBillPhaseKey(left: string, right: string): number {
+  const a = billKeyParts.exec(left);
+  const b = billKeyParts.exec(right);
+  if (a && b) {
+    const numberDiff = Number(a[2]) - Number(b[2]);
+    if (numberDiff !== 0) return numberDiff;
+    if (a[1] !== b[1]) return a[1] === 'C' ? -1 : 1;
+    const suffixA = a[3] ?? '';
+    const suffixB = b[3] ?? '';
+    if (suffixA !== suffixB) return suffixA < suffixB ? -1 : 1;
+  }
+  return left < right ? -1 : left > right ? 1 : 0;
 }

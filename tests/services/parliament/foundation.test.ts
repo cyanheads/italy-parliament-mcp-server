@@ -5,9 +5,20 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { readChambers } from '@/services/parliament/federation.js';
-import { parseBillKey, parseMemberId, parseVoteKey } from '@/services/parliament/identifiers.js';
+import {
+  cameraBillUriVariants,
+  compareBillPhaseKey,
+  parseBillKey,
+  parseMemberId,
+  parseVoteKey,
+} from '@/services/parliament/identifiers.js';
 import { decodeCursor, encodeCursor, mergePages } from '@/services/parliament/pagination.js';
-import { select } from '@/services/parliament/sparql-client.js';
+import {
+  batchSenateQuery,
+  select,
+  senateGetUrlLength,
+  senateGetUrlMaxBytes,
+} from '@/services/parliament/sparql-client.js';
 
 vi.mock('@/services/parliament/upstream-fetch.js', () => ({
   fetchUpstream: (url: URL, init: RequestInit) => fetch(url, init),
@@ -375,6 +386,13 @@ describe('shared keysets and identifiers', () => {
       number: '1822',
       key: '19:S.1822',
     });
+    expect(parseBillKey('http://dati.camera.it/ocd/attocamera.rdf/ac19_1917-B')).toEqual({
+      chamber: 'camera',
+      legislature: 19,
+      number: '1917-b',
+      key: '19:C.1917-b',
+      uri: 'http://dati.camera.it/ocd/attocamera.rdf/ac19_1917-b',
+    });
     expect(parseBillKey('https://dati.senato.it/ddl/59945.html')).toEqual({
       chamber: 'senato',
       uri: 'http://dati.senato.it/ddl/59945',
@@ -384,5 +402,46 @@ describe('shared keysets and identifiers', () => {
         data: expect.objectContaining({ field: 'key', reason: 'invalid_selector' }),
       }),
     );
+  });
+
+  it('expands per-segment Camera act URI suffix variants and orders bill phase keys', () => {
+    expect(cameraBillUriVariants('http://dati.camera.it/ocd/attocamera.rdf/ac19_3189')).toEqual([
+      'http://dati.camera.it/ocd/attocamera.rdf/ac19_3189',
+    ]);
+    expect(cameraBillUriVariants('https://dati.camera.it/ocd/attocamera.rdf/ac19_1917-b')).toEqual([
+      'http://dati.camera.it/ocd/attocamera.rdf/ac19_1917-b',
+      'http://dati.camera.it/ocd/attocamera.rdf/ac19_1917-B',
+    ]);
+    expect(
+      cameraBillUriVariants('http://dati.camera.it/ocd/attocamera.rdf/ac17_2679-bis-b'),
+    ).toEqual([
+      'http://dati.camera.it/ocd/attocamera.rdf/ac17_2679-bis-b',
+      'http://dati.camera.it/ocd/attocamera.rdf/ac17_2679-bis-B',
+      'http://dati.camera.it/ocd/attocamera.rdf/ac17_2679-BIS-b',
+      'http://dati.camera.it/ocd/attocamera.rdf/ac17_2679-BIS-B',
+    ]);
+    expect(cameraBillUriVariants('http://dati.camera.it/ocd/attocamera.rdf/ac12_21bis')).toEqual([
+      'http://dati.camera.it/ocd/attocamera.rdf/ac12_21bis',
+      'http://dati.camera.it/ocd/attocamera.rdf/ac12_21BIS',
+    ]);
+    expect(
+      ['19:S.615', '19:C.62', '19:S.62', '19:S.62-B', '19:S.273'].toSorted(compareBillPhaseKey),
+    ).toEqual(['19:C.62', '19:S.62', '19:S.62-B', '19:S.273', '19:S.615']);
+  });
+
+  it('batches Senate GET queries at the exact serialized URL ceiling', () => {
+    expect(batchSenateQuery([], (batch) => `SELECT * WHERE { ${batch.join(',')} }`)).toEqual([]);
+    const build = (batch: readonly string[]) =>
+      `SELECT ?x WHERE { FILTER(?x IN (${batch.map((id) => `"${id}"`).join(',')})) }`;
+    const exactTwo = senateGetUrlLength(build(['a', 'b']));
+    expect(batchSenateQuery(['a', 'b'], build, exactTwo)).toHaveLength(1);
+    const split = batchSenateQuery(['a', 'b', 'c'], build, exactTwo);
+    expect(split.map((entry) => entry.items)).toEqual([['a', 'b'], ['c']]);
+    for (const entry of split)
+      expect(senateGetUrlLength(entry.query)).toBeLessThanOrEqual(exactTwo);
+    expect(senateGetUrlMaxBytes).toBe(1_900);
+    // Single item over budget still emits one batch instead of dropping or looping.
+    const singleOver = batchSenateQuery(['oversized'], build, 50);
+    expect(singleOver).toEqual([{ items: ['oversized'], query: build(['oversized']) }]);
   });
 });
