@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.4](changelog/0.2.x/0.2.4.md) — 2026-12-10 · 🛡️ Security
+
+Fix itparl_get_bill Senate hydration, send curated Camera queries in forms the Camera gateway accepts, accept bill keys with a slash part or spaced ordinal, and correct member memberships, rapporteurs, and bill counts.
+
 ## [0.2.3](changelog/0.2.x/0.2.3.md) — 2026-12-06
 
 Bound curated Senate GET queries under the gateway URL limit, fix case-insensitive bill matching and multi-iter/multi-bill handling, and restore missing referral, sitting, role, and group fields.
