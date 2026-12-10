@@ -234,7 +234,7 @@ describe('itparl_get_vote', () => {
       ]),
     });
     expect(requests.find(({ query }) => query.includes('?groupName'))?.query).toContain(
-      'STR(?start) <= "20261022"',
+      'BIND(STR(?start) AS ?startDay) BIND(IF(!BOUND(?end), "", STR(?end)) AS ?endDay) FILTER(?startDay <= "20261022" && (?endDay = "" || ?endDay >= "20261022"))',
     );
     expect(resultText(result)).toContain(`](<${pdf}>)`);
     const withoutGroupCounts = await runToolContract(getVoteTool, {
@@ -410,7 +410,7 @@ describe('itparl_search_votes', () => {
         return [{ deputy: uri(cameraMember), person: uri(`${camera}persona.rdf/p301558`) }];
       if (query.includes('AS ?orderDate'))
         return [{ v, orderDate: literal(senateRow ? '2026-09-09' : '20260909') }];
-      if (query.includes('COUNT(DISTINCT ?v)'))
+      if (query.includes(senateRow ? 'COUNT(DISTINCT ?v)' : '?position (SUM(1) AS ?count)'))
         return senateRow
           ? [{ published: uri(`${osr}favorevole`), count: literal('3') }]
           : [{ position: literal('for'), count: literal('2') }];
@@ -500,10 +500,13 @@ describe('itparl_search_votes', () => {
       notices: [expect.objectContaining({ code: 'partial_source_coverage' })],
     });
     expect(requests.every(({ chamber }) => chamber === 'camera')).toBe(true);
+    // A missing or non-integer date counts as 0, as COALESCE(cast, 0) did.
     expect(requests[0]?.query).toContain(
-      'FILTER(COALESCE(<http://www.w3.org/2001/XMLSchema#integer>(?rawDate), 0) < 20261102',
+      'BIND(<http://www.w3.org/2001/XMLSchema#integer>(?rawDate) AS ?dateCast) BIND(IF(!BOUND(?dateCast), 0, ?dateCast) AS ?dateNumber) BIND(STR(?v) AS ?voteKey)',
     );
-    expect(requests[0]?.query).toContain(`STR(?v) < "${newer}"`);
+    expect(requests[0]?.query).toContain(
+      `FILTER(?dateNumber < 20261102 || (?dateNumber = 20261102 && ?voteKey < "${newer}"))`,
+    );
     state = 'failed';
     requests.length = 0;
     const retry = await runToolContract(searchVotesTool, { ...input, cursor, limit: 2 });

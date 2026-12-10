@@ -2,7 +2,7 @@
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
-import { lookupBill } from './bill-index.js';
+import { cameraPhaseNotLookedUp, lookupBill } from './bill-index.js';
 import {
   compareDebates,
   type DebateAfter,
@@ -13,7 +13,13 @@ import {
 import { hydrateDebates } from './debate-records.js';
 import type { DebateInput } from './debate-schema.js';
 import { readChambers } from './federation.js';
-import { type Legislature, legislatureSchema, parseBillKey, parseMemberId } from './identifiers.js';
+import {
+  type Legislature,
+  legislatureSchema,
+  parseBillKey,
+  parseMemberId,
+  unreadBillLinkNotices,
+} from './identifiers.js';
 import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from './pagination.js';
 import { legislatures } from './reference-data.js';
 import { type Chamber, chamberSchema, sourcesFor, upstreamPartialReason } from './sparql-client.js';
@@ -144,10 +150,22 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
   const scoped = chosen.filter(
     (chamber) => (!cameraOnly || chamber === 'camera') && (!speaker || speaker.chamber === chamber),
   );
-  if (scoped.includes('camera')) notices.push(...coverage(input, term));
+  // Camera links debates to act URIs, so a phase number those URIs cannot express is not searchable there.
+  const unidentified =
+    bill?.phases.filter((phase) => phase.chamber === 'camera' && !parseBillKey(phase.key).uri) ??
+    [];
+  if (scoped.includes('camera'))
+    notices.push(
+      ...coverage(input, term),
+      ...unidentified.map(({ key }) => cameraPhaseNotLookedUp(key)),
+    );
   const candidates = scoped.filter((chamber) => {
     if (lookup && !bill) return false;
-    if (bill && !bill.phases.some((phase) => phase.chamber === chamber)) return false;
+    if (
+      bill &&
+      !bill.phases.some((phase) => phase.chamber === chamber && !unidentified.includes(phase))
+    )
+      return false;
     if (chamber === 'senato') return term === undefined || (typeof term === 'number' && term >= 13);
     return (
       term === undefined || term === 'costituente' || (typeof term === 'number' && term !== 13)
@@ -230,8 +248,11 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
         hydrated.set(id, value);
     }
   }
+  notices.push(
+    ...unreadBillLinkNotices(merged.items.flatMap(({ id }) => hydrated.get(id)?.unreadBills ?? [])),
+  );
   const items = merged.items.map(({ id, chamber }) => {
-    const item = hydrated.get(id);
+    const item = hydrated.get(id)?.row;
     if (!item) invalidDebateData(chamber);
     if (item.chamber === 'camera' && speakers !== 'all')
       return {

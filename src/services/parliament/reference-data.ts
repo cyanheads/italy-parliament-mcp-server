@@ -205,6 +205,15 @@ export const bundledReference = {
     },
     {
       entity: 'bill',
+      chamber: 'senato',
+      key_pattern:
+        '<legislature>:S.<number>/<part>, <legislature>:C.<number>/<part>, or <legislature>:C.<number>-<suffix> <ordinal>',
+      uri_pattern: 'http://dati.senato.it/ddl/<idFase>',
+      example: '19:S.1689/I',
+      example_source_url: 'https://dati.senato.it/ddl/59799.html',
+    },
+    {
+      entity: 'bill',
       chamber: 'camera',
       key_pattern: '<legislature>:C.<number> or A.C. <number>',
       uri_pattern: 'http://dati.camera.it/ocd/attocamera.rdf/ac<legislature>_<number>',
@@ -266,13 +275,25 @@ export const bundledReference = {
       chamber: 'camera',
       constraint: 'dialect',
       detail:
-        'SPARQL 1.1. SELECT and ASK support VALUES, BIND, SAMPLE, GROUP_CONCAT, EXISTS, NOT EXISTS, MINUS, NOT IN, COALESCE, IF, CONCAT, SUBSTR, STRLEN, YEAR, MONTH and expressions in GROUP BY. GRAPH accepts only the published Camera base, iter and votazioni graphs. Use the base graph to avoid duplicate rdf:type matches.',
+        'SPARQL 1.1. SELECT and ASK support VALUES, BIND, SAMPLE, GROUP_CONCAT, EXISTS, NOT EXISTS, MINUS, NOT IN, COALESCE, IF, CONCAT, SUBSTR, STRLEN, YEAR, MONTH and expressions in GROUP BY. GRAPH accepts only the published Camera base, iter and votazioni graphs. Use the base graph to avoid duplicate rdf:type matches. The gateway row lists forms the Camera gateway refuses.',
+    },
+    {
+      chamber: 'camera',
+      constraint: 'gateway',
+      detail:
+        'A gateway in front of the endpoint answers some valid queries with a Request Rejected page, reported as upstream_rejected_query and never retried. It scores the whole query, so a form can pass in one query and be refused in another. Refused forms include FROM beside a ; or a # IRI, COALESCE, CONCAT, GROUP_CONCAT, COUNT, SUBSTR, an IF whose condition opens with a function call, and &&/|| chains that compare STR or REGEX results. Select a graph with GRAPH, write IF(!BOUND(?v), default, expression) for a fallback, BIND a function result before comparing it, use IN (…) for alternative values, and count with SUM(1) over a SELECT DISTINCT subquery.',
     },
     {
       chamber: 'senato',
       constraint: 'dialect',
       detail:
         'SPARQL 1.0 with aggregate and subquery extensions. VALUES, BIND, SAMPLE and GRAPH are disabled. Keep SELECT subqueries before UNION to avoid a gateway refusal.',
+    },
+    {
+      chamber: 'senato',
+      constraint: 'gateway',
+      detail:
+        'CloudFront in front of the endpoint answers some queries with HTTP 403: a "|" inside a FILTER string, or an IRI comparison on the selected resource such as ?root IN (<…>) beside a CONCAT projection, where FILTER(STR(?root) IN ("…")) passes. A 403 can also be an address block, so these refusals are reported as upstream_unavailable. VALUES and BIND fail upstream with Virtuoso SP030, and a sorted OFFSET past 10,000 rows returns HTTP 500 HTML.',
     },
     ...(['camera', 'senato'] as const).flatMap((chamber) => [
       {

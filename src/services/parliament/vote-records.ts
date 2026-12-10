@@ -5,8 +5,9 @@ import {
   compareBillPhaseKey,
   isoDate,
   type MemberId,
-  parseBillKey,
+  matchBillKey,
   parseMemberId,
+  type UnreadBillLink,
   type VoteKey,
 } from './identifiers.js';
 import type { Notice } from './pagination.js';
@@ -64,6 +65,7 @@ type HydratedVote = {
   row: VoteWithPosition;
   presiding?: MemberId;
   sittingGap: boolean;
+  unreadBills: UnreadBillLink[];
 };
 
 function existsFlag(value: string | undefined) {
@@ -127,13 +129,18 @@ function normalizeVote(
       : new RegExp(kindLabelPattern([kind]), 'iu').test(label ?? ''),
   );
   const matchingLinks = new Set<string>();
+  const unreadBills: UnreadBillLink[] = [];
+  // A published link is the publisher's data, so one outside the key grammar is reported, never thrown.
+  const readLink = (value: string, selector: string) => {
+    const phase = matchBillKey(selector);
+    if (phase?.key) matchingLinks.add(phase.key);
+    else unreadBills.push({ record: key, value });
+  };
   for (const link of links) {
     if (camera && link.linked?.value.startsWith(`${ocd}attocamera.rdf/`)) {
-      const phase = parseBillKey(link.linked.value);
-      if (phase.key) matchingLinks.add(phase.key);
+      readLink(link.linked.value, link.linked.value);
     } else if (!camera && link.phase?.value && link.phaseTerm?.value === String(legislature)) {
-      const phase = parseBillKey(`${legislature}:${link.phase.value}`);
-      if (phase.key) matchingLinks.add(phase.key);
+      readLink(link.phase.value, `${legislature}:${link.phase.value}`);
     }
   }
   const sortedLinks = [...matchingLinks].sort(compareBillPhaseKey);
@@ -187,6 +194,7 @@ function normalizeVote(
       !sittingMetadata?.sittingType &&
       !sittingMetadata?.sittingNumber &&
       !sittingMetadata?.sittingDate,
+    unreadBills,
   };
 }
 

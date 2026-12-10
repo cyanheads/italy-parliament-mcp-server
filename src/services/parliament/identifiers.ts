@@ -2,6 +2,7 @@
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
+import type { Notice } from './pagination.js';
 import type { Chamber } from './sparql-client.js';
 
 export const legislatureSchema = z.union([
@@ -28,9 +29,19 @@ export function cameraLegislatureUri(term: Legislature): string {
   return `${cameraLegislatureBase}${slug}`;
 }
 
-/** Normalize a published date (Camera publishes `YYYYMMDD`) to a valid `YYYY-MM-DD`. */
+/**
+ * Normalize a published date to a valid `YYYY-MM-DD`. Camera publishes `YYYYMMDD`; Senate signature
+ * dates are `xsd:date` literals printed with a midnight time (`2011-03-10 00:00:00.0`). Any other
+ * time, a zone offset, or an impossible calendar date leaves the date unknown.
+ */
 export function isoDate(value: string | undefined): string | undefined {
-  return z.iso.date().safeParse(value?.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3')).data;
+  return z.iso
+    .date()
+    .safeParse(
+      value
+        ?.replace(/^(\d{4})(\d{2})(\d{2})$/u, '$1-$2-$3')
+        .replace(/^(\d{4}-\d{2}-\d{2}) 00:00:00(?:\.0+)?$/u, '$1'),
+    ).data;
 }
 
 /** Strip the damaged trailing date fragment the Camera appends to some organization titles. */
@@ -128,24 +139,38 @@ export function parseVoteKey(input: string): VoteKey {
   return { chamber, legislature, id, key: `${chamber}:${id}`, uri };
 }
 
-/** A proposal number, optionally joined to other proposals and followed by a phase suffix. */
-export const billNumberPattern =
-  '[1-9][0-9]*(-[1-9][0-9]*)*(-[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)*)?';
-/** Camera also publishes the constitutional draft numbered 0 and unsplit numbers such as 21bis. */
-export const cameraBillNumberPattern = `(0|[1-9][0-9]*(bis|ter|quater)|${billNumberPattern})`;
+/** The proposal numbers that open a phase number, such as `427-731-888`. */
+const proposalNumbers = '[1-9][0-9]*(-[1-9][0-9]*)*';
+/**
+ * A proposal number, optionally followed by a phase suffix. The Senate index also prints a spaced
+ * Latin ordinal on the first suffix (`1746-TER DECIES`) and one trailing `/` part on budget
+ * variation bills (`643-BIS/I`, `57/bis`).
+ */
+export const billNumberPattern = `${proposalNumbers}(-[A-Za-z][A-Za-z0-9]*( [Dd][Ee][Cc][Ii][Ee][Ss])?(-[A-Za-z0-9]+)*)?(/[A-Za-z]+)?`;
+/**
+ * A number in a Camera act URI: hyphen suffixes only, plus the constitutional draft numbered 0 and
+ * unsplit numbers such as 21bis. A Camera phase number outside it has no known Camera URI.
+ */
+export const cameraBillNumberPattern = `(0|[1-9][0-9]*(bis|ter|quater)|${proposalNumbers}(-[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)*)?)`;
 export const canonicalBillPhase = new RegExp(`^[CS]\\.${billNumberPattern}$`, 'u');
 const cameraAct = new RegExp(
   `^https?://dati\\.camera\\.it/ocd/attocamera\\.rdf/ac([^_]+)_(${cameraBillNumberPattern})$`,
   'u',
 );
+const cameraActNumber = new RegExp(`^${cameraBillNumberPattern}$`, 'u');
+// A bare chamber letter (`C 3189`) needs whitespace after it; the lookahead checks it without consuming it.
 const phaseKey = new RegExp(
-  `^(?:([^:\\s]+):)?(A\\.\\s*[CS]\\s*\\.|A[CS]|[CS]\\s*\\.|[CS]\\s+|DDL\\s+S\\s*\\.)\\s*(${cameraBillNumberPattern})$`,
+  `^(?:([^:\\s]+):)?(A\\.\\s*[CS]\\s*\\.|A[CS]|[CS]\\s*\\.|[CS](?=\\s)|DDL\\s+S\\s*\\.)\\s*(0|[1-9][0-9]*(bis|ter|quater)|${billNumberPattern})$`,
   'iu',
 );
 const senateBillNumber = new RegExp(`^${billNumberPattern}$`, 'u');
 
-/** Normalize a bill phase selector. A Senate phase URI needs index resolution for its bill number. */
-export function parseBillKey(input: string): BillKey {
+/**
+ * Read a bill phase selector, or return undefined when the value is not one. A Senate phase URI
+ * needs index resolution for its bill number; a Camera key gets a `uri` only when Camera act URIs
+ * can express its number.
+ */
+export function matchBillKey(input: string): BillKey | undefined {
   const value = input.trim();
   const senateUri = /^https?:\/\/dati\.senato\.it\/ddl\/(\d+)(?:\.html)?$/u.exec(value);
   if (senateUri) return { chamber: 'senato', uri: `http://dati.senato.it/ddl/${senateUri[1]}` };
@@ -160,13 +185,36 @@ export function parseBillKey(input: string): BillKey {
     (term !== undefined && legislature === undefined) ||
     (chamber === 'senato' && !senateBillNumber.test(selectedNumber))
   )
-    throw invalidSelector('key');
+    return;
   const number = chamber === 'camera' ? selectedNumber.toLowerCase() : selectedNumber;
   if (legislature === undefined) return { chamber, number };
   const key = `${legislature}:${chamber === 'camera' ? 'C.' : 'S.'}${number}`;
-  if (chamber === 'senato') return { chamber, legislature, number, key };
+  if (chamber === 'senato' || !cameraActNumber.test(number))
+    return { chamber, legislature, number, key };
   const uri = `http://dati.camera.it/ocd/attocamera.rdf/ac${legislature}_${number}`;
   return { chamber, legislature, number, key, uri };
+}
+
+/** Normalize a caller's bill phase selector, rejecting a value that is not one. */
+export function parseBillKey(input: string): BillKey {
+  const key = matchBillKey(input);
+  if (!key) throw invalidSelector('key');
+  return key;
+}
+
+/** A published bill link that does not read as a bill key, and the record that carries it. */
+export interface UnreadBillLink {
+  record: string;
+  value: string;
+}
+
+/** Name each unreadable published bill link once, with every record on the page that carries it. */
+export function unreadBillLinkNotices(links: readonly UnreadBillLink[]): Notice[] {
+  return [...Map.groupBy(links, ({ value }) => value)].map(([value, entries]) => ({
+    code: 'unreadable_bill_link',
+    message: `Published bill link "${value}" on ${[...new Set(entries.map(({ record }) => record))].join(', ')} is not a readable bill key and is not listed.`,
+    reference_topic: 'identifiers',
+  }));
 }
 
 /** Return per-segment lower/upper suffix variants of a Camera act URI for case-sensitive SPARQL joins. */

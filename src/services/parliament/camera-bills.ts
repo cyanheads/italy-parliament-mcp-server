@@ -15,6 +15,7 @@ import {
   uniqueRecords,
 } from './bill-query.js';
 import type { BillPhase } from './bill-schema.js';
+import { cameraWhere, ifBound } from './camera-sparql.js';
 import { cameraText } from './camera-text.js';
 import {
   cameraBillNumberPattern,
@@ -28,19 +29,21 @@ import {
 import { encodePublishedLinkSpaces, select } from './sparql-client.js';
 import { rdfLiteral, textIndexExpression } from './sparql-literal.js';
 
-const graph = `FROM <${ocd}>`;
 const base = '?root a ocd:atto; dc:title ?title .';
-const orderDate =
-  'COALESCE(REPLACE(STR(?published), "^([0-9]{4})([0-9]{2})([0-9]{2})$", "$1-$2-$3"), "")';
+const orderDate = ifBound(
+  '?published',
+  'REPLACE(STR(?published), "^([0-9]{4})([0-9]{2})([0-9]{2})$", "$1-$2-$3")',
+);
 const cameraDateLiteral = (date: string) => rdfLiteral(date.replaceAll('-', ''));
 const state =
   '?root ocd:rif_statoIter ?event . ?event dc:type ?status . OPTIONAL { ?event dc:date ?statusDate }';
-const latestState = `${state}
+/** Keep only the latest `state` event. BIND and FILTER clauses follow every triple pattern. */
+const latestStateFilter = `BIND(${ifBound('?statusDate')} AS ?statusDay) BIND(STR(?event) AS ?eventKey)
   FILTER NOT EXISTS {
     ?root ocd:rif_statoIter ?newer . ?newer dc:type ?newStatus .
     OPTIONAL { ?newer dc:date ?newDate }
-    FILTER(COALESCE(STR(?newDate), "") > COALESCE(STR(?statusDate), "") ||
-      (COALESCE(STR(?newDate), "") = COALESCE(STR(?statusDate), "") && STR(?newer) > STR(?event)))
+    BIND(${ifBound('?newDate')} AS ?newDay) BIND(STR(?newer) AS ?newerKey)
+    FILTER(?newDay > ?statusDay || (?newDay = ?statusDay && ?newerKey > ?eventKey))
   }`;
 
 const cameraNature = {
@@ -78,23 +81,26 @@ function cameraSelect(
 ) {
   return select(
     'camera',
-    `${billPrefixes} SELECT DISTINCT ${columns} ${graph} WHERE { ${pattern} } ${tail}`,
+    `${billPrefixes} SELECT DISTINCT ${columns} ${cameraWhere(pattern)} ${tail}`,
     signal,
     detail ? billDetailCache : {},
   );
 }
 
+/** Signature triples, and the BIND and FILTER clauses that follow every triple pattern. */
 function signaturePattern(member: MemberId, term: Legislature) {
   const person = rdfLiteral(member.uri);
   const deputyPrefix = cameraDeputyPrefix(member);
   // Kingdom deputy suffixes use published numbers such as 8 and 08 for the same legislature.
-  const deputy = member.id.startsWith('pr')
-    ? `STRSTARTS(STR(?signer), ${rdfLiteral(deputyPrefix)})`
-    : `STR(?signer) = ${rdfLiteral(`${deputyPrefix}${term}`)}`;
-  return `?root ?role ?signer .
+  const signer = member.id.startsWith('pr')
+    ? `BIND(STRSTARTS(?signerKey, ${rdfLiteral(deputyPrefix)}) AS ?deputySigner) FILTER(?signerKey = ${person} || ?deputySigner || ?personKey = ${person})`
+    : `FILTER(?signerKey IN (${person}, ${rdfLiteral(`${deputyPrefix}${term}`)}) || ?personKey = ${person})`;
+  return {
+    pattern: `?root ?role ?signer .
     FILTER(?role IN (ocd:primo_firmatario, ocd:altro_firmatario))
-    OPTIONAL { ?signer ocd:rif_persona ?person }
-    FILTER(STR(?signer) = ${person} || ${deputy} || STR(?person) = ${person})`;
+    OPTIONAL { ?signer ocd:rif_persona ?person }`,
+    filter: `BIND(STR(?signer) AS ?signerKey) BIND(STR(?person) AS ?personKey) ${signer}`,
+  };
 }
 
 function cameraTitle(row: BillBindings, root: string, order = 1): BillPhase {
@@ -146,6 +152,7 @@ export async function searchCameraBills(
   const sameDate = date_from && date_from === date_to;
   const natureValues = nature && cameraBillNature(term, nature).values;
   if (nature && !natureValues) return [];
+  const signature = member && signaturePattern(member, term);
   const conditions = [
     cameraTerm(term),
     `FILTER(REGEX(STR(?root), ${rdfLiteral(`^${cameraActPrefix.replaceAll('.', '[.]')}${term}_${cameraBillNumberPattern}$`)}))`,
@@ -160,16 +167,20 @@ export async function searchCameraBills(
       `?root ocd:iniziativa ?publishedInitiative .
       FILTER NOT EXISTS { ?root ocd:rif_trasmissione ?incoming .
         OPTIONAL { ?incoming (dcterms:provenance|dc:provenance) ?from }
-        FILTER(!BOUND(?from) || LCASE(STR(?from)) = "senato") }
+        BIND(LCASE(STR(?from)) AS ?fromChamber) FILTER(!BOUND(?from) || ?fromChamber = "senato") }
       FILTER(!REGEX(STR(?title), "^\\\\s*S[.]\\\\s*[0-9]", "i"))`,
     initiative &&
       `?root ocd:iniziativa ?i . FILTER(REGEX(STR(?i), ${rdfLiteral(cameraInitiative[initiative])}, "i"))`,
-    status && `${latestState} FILTER(STR(?status) = ${rdfLiteral(status)})`,
-    member && signaturePattern(member, term),
-    `OPTIONAL { ?root dc:date ?published } BIND(${orderDate} AS ?date)`,
+    status && `${state} FILTER(STR(?status) = ${rdfLiteral(status)})`,
+    signature?.pattern,
+    `OPTIONAL { ?root dc:date ?published }`,
+    status && latestStateFilter,
+    signature?.filter,
+    `BIND(${orderDate} AS ?date)`,
     date_from && `FILTER(STR(?published) ${sameDate ? '=' : '>='} ${cameraDateLiteral(date_from)})`,
     date_to && !sameDate && `FILTER(STR(?published) <= ${cameraDateLiteral(date_to)})`,
-    after && `FILTER(!BOUND(?published) || STR(?published) <= ${cameraDateLiteral(after[0])})`,
+    after &&
+      `BIND(STR(?published) AS ?publishedDay) FILTER(!BOUND(?published) || ?publishedDay <= ${cameraDateLiteral(after[0])})`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -193,22 +204,24 @@ export async function searchCameraBills(
   }
 }
 
-/** Read published summary fields for a batch selected by the Camera root query. */
+/**
+ * Read published summary fields for a batch selected by the Camera root query. A key whose number
+ * Camera act URIs cannot express has no Camera identifier to read and is left out.
+ */
 export async function readCameraBills(keys: readonly string[], signal: AbortSignal) {
-  if (keys.length === 0) return new Map<string, BillPhase>();
   const values = [
     ...new Set(
       keys.flatMap((key) => {
         const uri = parseBillKey(key).uri;
-        if (!uri?.startsWith(cameraActPrefix)) invalidBillData('camera');
-        return cameraBillUriVariants(uri).map((variant) => `<${variant}>`);
+        return uri ? cameraBillUriVariants(uri).map((variant) => `<${variant}>`) : [];
       }),
     ),
   ];
+  if (values.length === 0) return new Map<string, BillPhase>();
   const { rows } = await cameraSelect(
     columns,
     `VALUES ?root { ${values.join(' ')} } ${base} ${fields}`,
-    'ORDER BY DESC(COALESCE(STR(?statusDate), "")) DESC(STR(?event))',
+    `ORDER BY DESC(${ifBound('?statusDate')}) DESC(STR(?event))`,
     signal,
     true,
   );
@@ -223,14 +236,15 @@ export async function readCameraBills(keys: readonly string[], signal: AbortSign
 
 /** Get published signatures and their capacities by act key. */
 export async function cameraSignedBills(member: MemberId, term: Legislature, signal: AbortSignal) {
+  const signature = signaturePattern(member, term);
   const result = new Map<string, boolean>();
   let after = '';
   for (;;) {
     const { rows } = await select(
       'camera',
-      `${billPrefixes} SELECT ?root (MAX(IF(?role = ocd:primo_firmatario, 1, 0)) AS ?first) ${graph}
-      WHERE { ?root a ocd:atto . ${cameraTerm(term)} ${signaturePattern(member, term)}
-      FILTER(STR(?root) > ${rdfLiteral(after)}) } GROUP BY ?root ORDER BY STR(?root) LIMIT 500`,
+      `${billPrefixes} SELECT ?root (MAX(IF(?role = ocd:primo_firmatario, 1, 0)) AS ?first)
+      ${cameraWhere(`?root a ocd:atto . ${cameraTerm(term)} ${signature.pattern} ${signature.filter}
+      FILTER(STR(?root) > ${rdfLiteral(after)})`)} GROUP BY ?root ORDER BY STR(?root) LIMIT 500`,
       signal,
     );
     for (const row of rows) {
@@ -280,7 +294,7 @@ export async function hydrateCameraBills(phases: readonly BillPhase[], signal: A
         `?root ?role ?signer .
       FILTER(?role IN (ocd:primo_firmatario, ocd:altro_firmatario))
       OPTIONAL { ?signer ocd:rif_persona ?person }
-      BIND(IF(isIRI(?signer), COALESCE(?person, ?signer), ?person) AS ?member)
+      BIND(IF(!BOUND(?person) && isIRI(?signer), ?signer, ?person) AS ?member)
       ${personNames}
       OPTIONAL { ?signer ocd:dataAggiuntaFirma ?added } OPTIONAL { ?signer ocd:dataRitiroFirma ?withdrawn }`,
       ),

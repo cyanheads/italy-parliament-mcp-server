@@ -412,6 +412,63 @@ describe('itparl_search_bills', () => {
     expect(requests[0]?.query).toContain('LIMIT 101');
   });
 
+  it.each([
+    [
+      'camera:301558',
+      'FILTER(?signerKey IN ("http://dati.camera.it/ocd/persona.rdf/p301558", "http://dati.camera.it/ocd/deputato.rdf/d301558_12") || ?personKey = "http://dati.camera.it/ocd/persona.rdf/p301558")',
+    ],
+    [
+      'camera:pr4189',
+      'BIND(STRSTARTS(?signerKey, "http://dati.camera.it/ocd/deputato.rdf/dr4189_") AS ?deputySigner) FILTER(?signerKey = "http://dati.camera.it/ocd/persona.rdf/pr4189" || ?deputySigner || ?personKey = "http://dati.camera.it/ocd/persona.rdf/pr4189")',
+    ],
+  ])('searches Camera bills by latest status and signatory %s', async (member_id, signer) => {
+    const root = uri(`${camera}attocamera.rdf/ac12_124`);
+    const requests = installSparqlFixture((query, chamber) => {
+      expect(chamber).toBe('camera');
+      if (query.includes('SELECT DISTINCT ?root ?date'))
+        return [{ root, date: literal('1995-12-30') }];
+      if (query.includes('SELECT DISTINCT ?root ?title'))
+        return [
+          {
+            root,
+            title: literal('Norme sulla scuola'),
+            published: literal('19951230'),
+            event: uri(`${camera}statoIter.rdf/9`),
+            status: literal('Approvato'),
+            statusDate: literal('19960110'),
+          },
+        ];
+      return [];
+    });
+    expect(
+      expectParity(
+        await runToolContract(searchBillsTool, { legislature: 12, status: 'Approvato', member_id }),
+      ),
+    ).toMatchObject({
+      items: [{ phase_keys: ['12:C.124'], status: 'Approvato', status_on: '1996-01-10' }],
+      next_cursor: null,
+    });
+    const search =
+      requests.find(({ query }) => query.includes('SELECT DISTINCT ?root ?date'))?.query ?? '';
+    expect(search).toContain('FILTER(STR(?status) = "Approvato")');
+    // Only the latest status event counts: no later event, or a later IRI on the same date.
+    expect(search).toContain(
+      'BIND(IF(!BOUND(?statusDate), "", STR(?statusDate)) AS ?statusDay) BIND(STR(?event) AS ?eventKey)',
+    );
+    expect(search).toContain(
+      'FILTER(?newDay > ?statusDay || (?newDay = ?statusDay && ?newerKey > ?eventKey))',
+    );
+    expect(search).toContain('BIND(STR(?signer) AS ?signerKey) BIND(STR(?person) AS ?personKey)');
+    expect(search).toContain(signer);
+    // Each BIND follows the OPTIONAL pattern that binds its input.
+    expect(search.indexOf('OPTIONAL { ?event dc:date ?statusDate }')).toBeLessThan(
+      search.indexOf('AS ?statusDay)'),
+    );
+    expect(search.indexOf('OPTIONAL { ?signer ocd:rif_persona ?person }')).toBeLessThan(
+      search.indexOf('AS ?personKey)'),
+    );
+  });
+
   it('returns the canonical phase for a bill joining several numbered proposals', async () => {
     const joined = `${senate}iterDdl/60173`;
     installSparqlFixture((query) => {
@@ -685,9 +742,271 @@ describe('historical Camera proposal identifiers', () => {
       });
     }
     expect(requests.every(({ query }) => !query.includes(report.value))).toBe(true);
-    expect(requests.some(({ query }) => query.includes('STR(?published) <= "19960504"'))).toBe(
-      true,
+    expect(
+      requests.some(({ query }) =>
+        query.includes(
+          'BIND(STR(?published) AS ?publishedDay) FILTER(!BOUND(?published) || ?publishedDay <= "19960504")',
+        ),
+      ),
+    ).toBe(true);
+  });
+});
+
+/** SPARQL ENCODE_FOR_URI: percent-encode everything outside the RFC 3986 unreserved set. */
+const encodeForUri = (value: string) =>
+  encodeURIComponent(value).replace(
+    /[!'()*]/gu,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+
+/**
+ * Answer one Camera bill collection page as the endpoint does: each projected field keyed as
+ * `?kN` (ENCODE_FOR_URI, "" when unbound), rows after the query's key-tuple continuation, ordered
+ * by the keys, 500 at most.
+ */
+function cameraCollectionPage(
+  query: string,
+  fields: readonly string[],
+  rows: readonly Record<string, ReturnType<typeof uri>>[],
+) {
+  const previous = [...query.matchAll(/\?k(\d+) > "([^"]*)"/gu)].map(([, , value]) => value ?? '');
+  const compare = (left: readonly string[], right: readonly string[]) => {
+    for (const [index, value] of left.entries()) {
+      const other = right[index] ?? '';
+      if (value !== other) return value < other ? -1 : 1;
+    }
+    return 0;
+  };
+  return rows
+    .map((row) => ({ row, keys: fields.map((field) => encodeForUri(row[field]?.value ?? '')) }))
+    .filter(({ keys }) => previous.length === 0 || compare(keys, previous) > 0)
+    .sort((left, right) => compare(left.keys, right.keys))
+    .slice(0, 500)
+    .map(({ row, keys }) => ({
+      ...row,
+      ...Object.fromEntries(keys.map((key, index) => [`k${index}`, literal(key)])),
+    }));
+}
+
+describe('Camera bill collections', () => {
+  const signatureFields = [
+    'root',
+    'role',
+    'member',
+    'given',
+    'family',
+    'label',
+    'added',
+    'withdrawn',
+  ] as const;
+  const signatures = 'SELECT DISTINCT ?root ?role ?member ?given ?family ?label ?added ?withdrawn';
+
+  it.each([
+    ['ascending', 200],
+    ['descending', 201],
+  ])(
+    'walks 601 signatures tied on bill and role across the page boundary in %s upstream order',
+    async (upstreamOrder, number) => {
+      const root = uri(`${camera}attocamera.rdf/ac12_${number}`);
+      const members = Array.from({ length: 601 }, (_, index) => 300_000 + index);
+      const published = members.map((id) => ({
+        root,
+        role: uri(`${camera}altro_firmatario`),
+        member: uri(`${camera}persona.rdf/p${id}`),
+        given: literal(`Nome${id}`),
+        family: literal('Rossi'),
+      }));
+      if (upstreamOrder === 'descending') published.reverse();
+      let pages = 0;
+      installSparqlFixture((query, chamber) => {
+        expect(chamber).toBe('camera');
+        if (query.includes('SELECT DISTINCT ?root ?title'))
+          return [{ root, title: literal('Norme sulle firme') }];
+        if (query.includes(signatures)) {
+          pages += 1;
+          if (pages > 2) throw new Error('The signature walk did not end after its last page');
+          expect(query).toContain('ORDER BY ?k0 ?k1 ?k2 ?k3 ?k4 ?k5 ?k6 ?k7 LIMIT 500');
+          return cameraCollectionPage(query, signatureFields, published);
+        }
+        return [];
+      });
+      const bill = expectParity(await runToolContract(getBillTool, { key: `12:C.${number}` }));
+      expect(pages).toBe(2);
+      expect(getBillTool.output.parse(bill).phases?.[0]?.signatories).toEqual(
+        members.map((id) => ({
+          name: `Nome${id} Rossi`,
+          first_signatory: false,
+          member_id: `camera:${id}`,
+        })),
+      );
+    },
+  );
+
+  it('keeps the published order when a key component is a prefix followed by -', async () => {
+    const root = uri(`${camera}attocamera.rdf/ac12_202`);
+    const signer = {
+      root,
+      role: uri(`${camera}altro_firmatario`),
+      member: uri(`${camera}persona.rdf/p301558`),
+      family: literal('Rossi'),
+    };
+    installSparqlFixture((query) => {
+      if (query.includes('SELECT DISTINCT ?root ?title'))
+        return [{ root, title: literal('Norme sulle firme') }];
+      if (query.includes(signatures))
+        return cameraCollectionPage(query, signatureFields, [
+          { ...signer, given: literal('Anna') },
+          { ...signer, given: literal('Anna-Maria') },
+        ]);
+      return [];
+    });
+    const bill = expectParity(await runToolContract(getBillTool, { key: '12:C.202' }));
+    // The former single key joined components with "/", which sorts after "-": Anna-Maria/… < Anna/….
+    expect(
+      getBillTool.output.parse(bill).phases?.[0]?.signatories?.map(({ name }) => name),
+    ).toEqual(['Anna-Maria Rossi', 'Anna Rossi']);
+  });
+});
+
+describe('countSignedBills distinct signed bills across merged Senate iters (#46)', () => {
+  /** A Senate-index signature row; `first` absent is the published co-signature shape. */
+  type Signed = { iter: number; key: string; first?: true };
+  const merged = [52019, 52731, 53104, 53107];
+  const onAll = (key: string, first?: true): Signed[] =>
+    merged.map((iter) => ({ iter, key, ...(first && { first }) }));
+  // Distinct members per case keep the module's SPARQL result cache from answering across cases.
+  let member = 0;
+  const signedBills = async ({
+    senateSignatures,
+    cameraActs,
+    cameraLinks = [],
+  }: {
+    senateSignatures?: Signed[];
+    cameraActs?: { act: string; first: boolean }[];
+    cameraLinks?: { iter: number; key: string }[];
+  }) => {
+    member += 1;
+    const senator = parseMemberId(`senato:${95000 + member}`);
+    const deputy = parseMemberId(`camera:${395000 + member}`);
+    installSparqlFixture((query, chamber) => {
+      if (chamber === 'camera')
+        return (cameraActs ?? []).map(({ act, first }) => ({
+          root: uri(`${camera}attocamera.rdf/ac19_${act}`),
+          first: literal(first ? '1' : '0'),
+        }));
+      expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+      if (query.includes('osr:senatore ?senator'))
+        return (senateSignatures ?? []).map(({ iter: id, key, first }) => ({
+          root: uri(`${senate}iterDdl/${id}`),
+          key: literal(key),
+          ...(first && { first: literal('1') }),
+        }));
+      if (query.includes('?signedKey'))
+        return cameraLinks.map(({ iter: id, key }) => ({
+          root: uri(`${senate}iterDdl/${id}`),
+          key: literal(key),
+        }));
+      throw new Error(`Unexpected signed-bill request ${query}`);
+    });
+    return countSignedBills(
+      {
+        requested: cameraActs ? deputy : senator,
+        ...(cameraActs && { camera: deputy }),
+        ...(senateSignatures && { senato: senator }),
+        notices: [],
+      },
+      19,
+      AbortSignal.timeout(1000),
     );
+  };
+
+  it.each<{
+    name: string;
+    senateSignatures?: Signed[];
+    cameraActs?: { act: string; first: boolean }[];
+    cameraLinks?: { iter: number; key: string }[];
+    expected: { first_signatory: number; co_signatory: number };
+  }>([
+    {
+      name: 'separate first-signed iters count once each, and two signed phases of one iter stay one bill',
+      senateSignatures: [
+        { iter: 60001, key: 'S.100', first: true },
+        { iter: 60001, key: 'S.100-B', first: true },
+        { iter: 60002, key: 'S.200', first: true },
+      ],
+      expected: { first_signatory: 2, co_signatory: 0 },
+    },
+    {
+      name: 'the first signatory of one merged bill signs the shared phases: one first-signatory bill',
+      senateSignatures: [
+        { iter: 52019, key: 'S.427', first: true },
+        ...onAll('C.2197', true),
+        ...onAll('S.427-731-888-891-B', true),
+        ...onAll('C.2197-B', true),
+        { iter: 61000, key: 'S.900' },
+      ],
+      expected: { first_signatory: 1, co_signatory: 1 },
+    },
+    {
+      name: 'the first signatory of another merged bill joins it to the shared phase',
+      senateSignatures: [{ iter: 52731, key: 'S.731', first: true }, ...onAll('C.2197', true)],
+      expected: { first_signatory: 1, co_signatory: 0 },
+    },
+    {
+      name: 'a co-signer of the shared phase who presented none of the merged bills',
+      senateSignatures: [...onAll('C.2197'), ...onAll('C.2197-B')],
+      expected: { first_signatory: 0, co_signatory: 1 },
+    },
+    {
+      name: 'signatures only on unshared phases keep one count per iter',
+      senateSignatures: [
+        { iter: 52019, key: 'S.427', first: true },
+        { iter: 52731, key: 'S.731' },
+        { iter: 53104, key: 'S.888' },
+      ],
+      expected: { first_signatory: 1, co_signatory: 2 },
+    },
+    {
+      name: 'two shared phases chain three iters into one bill',
+      senateSignatures: [
+        { iter: 70001, key: 'C.10' },
+        { iter: 70002, key: 'C.10' },
+        { iter: 70002, key: 'C.20', first: true },
+        { iter: 70003, key: 'C.20', first: true },
+        { iter: 70004, key: 'S.40' },
+      ],
+      expected: { first_signatory: 1, co_signatory: 1 },
+    },
+    {
+      name: 'shared phases forming a cycle make one bill',
+      senateSignatures: [
+        { iter: 70001, key: 'C.10' },
+        { iter: 70002, key: 'C.10' },
+        { iter: 70002, key: 'C.20' },
+        { iter: 70003, key: 'C.20' },
+        { iter: 70003, key: 'C.30', first: true },
+        { iter: 70001, key: 'C.30', first: true },
+      ],
+      expected: { first_signatory: 1, co_signatory: 0 },
+    },
+    {
+      name: 'a Camera act linked to several iters is one bill',
+      cameraActs: [
+        { act: '2197', first: true },
+        { act: '3000', first: false },
+      ],
+      cameraLinks: merged.map((iter) => ({ iter, key: 'C.2197' })),
+      expected: { first_signatory: 1, co_signatory: 1 },
+    },
+    {
+      name: 'a Camera co-signature and a Senate first signature join through their iters',
+      senateSignatures: [{ iter: 52019, key: 'S.427', first: true }],
+      cameraActs: [{ act: '2197', first: false }],
+      cameraLinks: merged.map((iter) => ({ iter, key: 'C.2197' })),
+      expected: { first_signatory: 1, co_signatory: 0 },
+    },
+  ])('$name', async ({ expected, ...signed }) => {
+    await expect(signedBills(signed)).resolves.toEqual(expected);
   });
 });
 
@@ -708,12 +1027,12 @@ describe('itparl_get_bill', () => {
           return new URLSearchParams({ query }).toString().length > 1940
             ? new Response(null, { status: 403 })
             : [];
-        const after = fullPage.findIndex((key) => query.includes(`STR(?v) < "${key}"`));
+        const after = fullPage.findIndex((key) => query.includes(`?voteKey < "${key}"`));
         const votes = query.includes('ocd:votazioneFinale')
           ? [final]
           : expanded
             ? fullPage.slice(after + 1)
-            : query.includes(`STR(?v) < "${final}"`)
+            : query.includes(`?voteKey < "${final}"`)
               ? [amendment]
               : [final, amendment];
         return votes.map((vote) => ({ v: uri(vote), orderDate: literal('20261102') }));
@@ -878,7 +1197,9 @@ describe('itparl_get_bill', () => {
       if (query.includes('SELECT DISTINCT ?root ?date')) {
         expect(query).toContain('?root ocd:iniziativa ?publishedInitiative');
         expect(query).toContain('FILTER NOT EXISTS { ?root ocd:rif_trasmissione ?incoming');
-        expect(query).toContain('LCASE(STR(?from)) = "senato"');
+        expect(query).toContain(
+          'BIND(LCASE(STR(?from)) AS ?fromChamber) FILTER(!BOUND(?from) || ?fromChamber = "senato")',
+        );
         const offset = Number(query.match(/OFFSET (\d+)/u)?.[1] ?? 0);
         const remaining = query.includes('20230102') ? acts.slice(1) : acts;
         return remaining.slice(offset, offset + 2).map((value) => ({
@@ -947,7 +1268,7 @@ describe('itparl_get_bill', () => {
       if (query.includes('SELECT DISTINCT ?root ?title'))
         return [{ root: uri(act), title: literal('Conversione in legge') }];
       if (query.includes('AS ?orderDate'))
-        return (query.includes(`STR(?v) < "${final}"`) ? [confidence] : [final, confidence]).map(
+        return (query.includes(`?voteKey < "${final}"`) ? [confidence] : [final, confidence]).map(
           (v) => ({ v: uri(v), orderDate: literal('20261126') }),
         );
       if (query.includes('SELECT DISTINCT ?v ?property'))
@@ -1303,7 +1624,7 @@ describe('itparl_get_bill', () => {
             },
           ];
         if (query.includes('SELECT DISTINCT ?root ?m ?n')) {
-          return query.includes('FILTER(?sort>') ? sigPage2 : sigPage1;
+          return query.endsWith(' OFFSET 500') ? sigPage2 : sigPage1;
         }
         return [];
       }
@@ -1337,7 +1658,7 @@ describe('itparl_get_bill', () => {
     const senatePhaseResult = (result.phases as { signatories?: unknown[] }[])[1];
     expect(senatePhaseResult?.signatories).toHaveLength(501);
     const senateRequests = requests.filter(({ chamber }) => chamber === 'senato');
-    expect(senateRequests.some(({ query }) => query.includes('FILTER(?sort>'))).toBe(true);
+    expect(senateRequests.some(({ query }) => query.endsWith(' OFFSET 500'))).toBe(true);
     expect(
       senateRequests.every(({ query }) => senateGetUrlLength(query) <= senateGetUrlMaxBytes),
     ).toBe(true);
@@ -2014,7 +2335,7 @@ describe('itparl_get_bill', () => {
       "Presidente del Consiglio dei ministri (MELONI), Ministro dell'economia e delle finanze (GIORGETTI) e Ministro della giustizia (NORDIO)";
     expect(longPresenter.length).toBeGreaterThan(120);
     const sigPage1 = Array.from({ length: 500 }, (_, i) => {
-      const name = i === 499 ? longPresenter : `Proponente ${String(i).padStart(3, '0')}`;
+      const name = i === 499 ? longPresenter : `Firmatario ${String(i).padStart(3, '0')}`;
       return {
         root: uri(ddls[0]!),
         n: literal(name),
@@ -2022,17 +2343,13 @@ describe('itparl_get_bill', () => {
         sort: literal(`${ddls[0]}||${name}||||${i === 0 ? '1' : '0'}|2026-10-01|2026-10-02`),
       };
     });
+    const regional = 'Presidente della Regione Siciliana';
     const sigPage2 = [
       {
         root: uri(ddls[0]!),
-        m: uri(`${senate}senatore/32600`),
-        g: literal('Maria Elisabetta'),
-        f: literal('Alberti Casellati'),
-        l: literal('Maria Elisabetta Alberti Casellati'),
+        n: literal(regional),
         p: literal('0'),
-        sort: literal(
-          `${ddls[0]}|${senate}senatore/32600||Maria Elisabetta|Alberti Casellati|Maria Elisabetta Alberti Casellati|0||`,
-        ),
+        sort: literal(`${ddls[0]}||${regional}||||0|2026-10-01|2026-10-02`),
       },
     ];
     const requests = installSparqlFixture((query, chamber) => {
@@ -2050,8 +2367,8 @@ describe('itparl_get_bill', () => {
           }));
         }
         if (query.includes('osr:presentatore')) {
-          if (!query.includes('ddl:60950')) return [];
-          return query.includes('FILTER(?sort>') ? sigPage2 : sigPage1;
+          if (!query.includes(`"${ddls[0]}"`)) return [];
+          return query.endsWith(' OFFSET 500') ? sigPage2 : sigPage1;
         }
         return [];
       }
@@ -2063,7 +2380,7 @@ describe('itparl_get_bill', () => {
     expect(firstPhase?.signatories).toHaveLength(501);
     expect(firstPhase?.signatories?.some(({ name }) => name === longPresenter)).toBe(true);
     const senateRequests = requests.filter(({ chamber }) => chamber === 'senato');
-    expect(senateRequests.some(({ query }) => query.includes('FILTER(?sort>'))).toBe(true);
+    expect(senateRequests.some(({ query }) => query.endsWith(' OFFSET 500'))).toBe(true);
     expect(
       senateRequests.every(({ query }) => senateGetUrlLength(query) <= senateGetUrlMaxBytes),
     ).toBe(true);

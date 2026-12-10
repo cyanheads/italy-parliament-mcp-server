@@ -139,7 +139,7 @@ it('keeps bill index lookups separate from completed debate coverage across page
     } else {
       if (query.includes('SELECT DISTINCT ?root ?term ?sitting')) {
         expect(query).toContain(`?selectedBill IN (<${cameraBill}>)`);
-        if (query.includes(`STR(?root) < "${newer}"`)) return [cameraRoot(older)];
+        if (query.includes(`?rootKey < "${newer}"`)) return [cameraRoot(older)];
         return [cameraRoot(newer), cameraRoot(older)];
       }
       if (query.includes('SELECT DISTINCT ?root ?kind')) {
@@ -193,14 +193,12 @@ it('keeps a Camera discussion continuation when the Senate bill index is unavail
     }
     if (query.includes('SELECT DISTINCT ?root ?term')) {
       expect(query).toContain(`<${act}>`);
-      return (query.includes(`STR(?root) < "${roots[0]}"`) ? roots.slice(1) : roots).map(
-        (root) => ({
-          root: uri(root),
-          sitting: uri(`${camera}seduta.rdf/s19_753`),
-          day: literal('20261126'),
-          term: uri(`${camera}legislatura.rdf/repubblica_19`),
-        }),
-      );
+      return (query.includes(`?rootKey < "${roots[0]}"`) ? roots.slice(1) : roots).map((root) => ({
+        root: uri(root),
+        sitting: uri(`${camera}seduta.rdf/s19_753`),
+        day: literal('20261126'),
+        term: uri(`${camera}legislatura.rdf/repubblica_19`),
+      }));
     }
     if (query.includes('SELECT DISTINCT ?root ?kind'))
       return roots
@@ -265,7 +263,7 @@ it('retains every speaker in matching Camera discussions across nested pages', a
       expect(query).toContain('deputato.rdf/d301558_');
       expect(query).toContain('FILTER(CONTAINS(LCASE(STR(?searchTitle)), "scuola"))');
       expect(query).toContain(`FILTER(?sitting = <${sitting}>)`);
-      if (query.includes(`STR(?root) < "${rootId}"`)) return [rootRow(olderId)];
+      if (query.includes(`?rootKey < "${rootId}"`)) return [rootRow(olderId)];
       return [rootRow(rootId), rootRow(olderId)];
     }
     const id = query.includes(`<${rootId}>`) ? rootId : olderId;
@@ -283,7 +281,7 @@ it('retains every speaker in matching Camera discussions across nested pages', a
     if (query.includes('SELECT DISTINCT ?root ?intervention ?deputy')) {
       expect(query).not.toContain('?selectedSpeaker');
       if (id === olderId) return [];
-      if (query.includes(`"${rootId}|${speech(499)}"`))
+      if (query.includes(`?rootKey = "${rootId}" && (?interventionKey > "${speech(499)}")`))
         return [
           {
             root: uri(id),
@@ -400,6 +398,91 @@ it('retains every speaker in matching Camera discussions across nested pages', a
   });
 });
 
+it.each([
+  ['ascending', 901],
+  ['descending', 902],
+])(
+  'walks Camera interventions tied on a discussion across page boundaries in %s upstream order',
+  async (upstreamOrder, sitting) => {
+    const discussion = (suffix: string) => `${camera}discussione.rdf/d19_${sitting}_${suffix}`;
+    const speech = (suffix: string, index: number) =>
+      `${camera}intervento.rdf/i${sitting}_${suffix}_${String(index).padStart(4, '0')}`;
+    // 700 interventions in the first discussion by key put a page boundary inside it; the second page
+    // is full, so the walk ends on an empty third page.
+    const counts = { '01': 700, '02': 300 } as const;
+    const published = Object.entries(counts).flatMap(([suffix, count]) =>
+      Array.from({ length: count }, (_, index) => ({
+        root: discussion(suffix),
+        intervention: speech(suffix, index),
+      })),
+    );
+    if (upstreamOrder === 'descending') published.reverse();
+    let pages = 0;
+    installSparqlFixture((query, chamber) => {
+      expect(chamber).toBe('camera');
+      if (query.includes('SELECT DISTINCT ?root ?term'))
+        return ['02', '01'].map((suffix) => ({
+          root: uri(discussion(suffix)),
+          sitting: uri(`${camera}seduta.rdf/s19_${sitting}`),
+          day: literal('20261110'),
+          term: uri(`${camera}legislatura.rdf/repubblica_19`),
+        }));
+      if (query.includes('SELECT DISTINCT ?root ?kind'))
+        return ['01', '02'].map((suffix) => ({
+          root: uri(discussion(suffix)),
+          kind: literal('title'),
+          value: literal(`Discussione ${suffix}`),
+        }));
+      if (query.includes('SELECT DISTINCT ?root ?intervention ?deputy')) {
+        pages += 1;
+        if (pages > 3) throw new Error('The intervention walk did not end after its last page');
+        // The page subquery orders by the key pair and continues after the last pair returned.
+        expect(query).toContain('} ORDER BY ?rootKey ?interventionKey LIMIT 500 }');
+        const root = /\?rootKey > "([^"]*)"/u.exec(query)?.[1];
+        const intervention = /\?interventionKey > "([^"]*)"/u.exec(query)?.[1];
+        return published
+          .filter(
+            (row) =>
+              root === undefined ||
+              row.root > root ||
+              (row.root === root && intervention !== undefined && row.intervention > intervention),
+          )
+          .toSorted((a, b) =>
+            a.root === b.root
+              ? a.intervention.localeCompare(b.intervention)
+              : a.root.localeCompare(b.root),
+          )
+          .slice(0, 500)
+          .map((row) => ({
+            root: uri(row.root),
+            intervention: uri(row.intervention),
+            deputy: uri(`${camera}deputato.rdf/d301558_19`),
+            title: literal('Intervento di Ada Rossi'),
+          }));
+      }
+      throw new Error(`Unexpected debate request ${query}`);
+    });
+    // A distinct sitting per case keeps the cached root page of one case out of the other.
+    const input = { chamber: 'camera', sitting_key: `camera:s19_${sitting}`, limit: 2 } as const;
+    const result = searchDebatesTool.output.parse(
+      expectParity(await runToolContract(searchDebatesTool, input)),
+    );
+    expect(pages).toBe(3);
+    expect(result.items.map(({ key }) => key)).toEqual([
+      `camera:d19_${sitting}_02`,
+      `camera:d19_${sitting}_01`,
+    ]);
+    for (const [index, suffix] of (['02', '01'] as const).entries()) {
+      const item = result.items[index];
+      expect(
+        item && 'speakers' in item
+          ? item.speakers.map(({ intervention_id }) => intervention_id)
+          : [],
+      ).toEqual(Array.from({ length: counts[suffix] }, (_, position) => speech(suffix, position)));
+    }
+  },
+);
+
 it('returns a Senate intervention with published agenda and an omitted speaker name', async () => {
   const root = uri(`${senate}intervento/19-481-10`);
   const sitting = uri(`${senate}sedutaassemblea/19-481`);
@@ -508,8 +591,9 @@ it('uses the published Camera sitting date for inclusive filtering and equal-dat
       expect(query).toContain('FILTER NOT EXISTS { ?sitting dc:date ?publishedDay }');
       expect(query).toContain('integer>(?day) >= 20250924');
       expect(query).toContain('integer>(?day) <= 20250924');
-      if (query.includes(`STR(?root) < "${first.root.value}"`)) {
-        expect(query).toContain('integer>(?day) = 20250924');
+      if (query.includes(`?rootKey < "${first.root.value}"`)) {
+        expect(query).toContain('integer>(?day) AS ?dayNumber)');
+        expect(query).toContain('?dayNumber = 20250924');
         return [second];
       }
       return [first, second];
@@ -557,7 +641,7 @@ it('continues from dated Camera discussions through the undated tail', async () 
         expect(query).not.toContain('?sitting dc:date ?day');
         return [oldestUndated];
       }
-      if (query.includes(`STR(?root) < "${discussion}dis01"`)) {
+      if (query.includes(`?rootKey < "${discussion}dis01"`)) {
         expect(query).toContain('!BOUND(?day) || ');
         return [newestUndated, oldestUndated];
       }

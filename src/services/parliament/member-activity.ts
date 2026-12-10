@@ -17,7 +17,9 @@ export const memberActivitySchema = z.strictObject({
       co_signatory: z.int().nonnegative().describe('Distinct bills signed only as co-signatory.'),
     })
     .optional()
-    .describe('Distinct bills signed in covered sources.'),
+    .describe(
+      'Distinct bills signed in covered sources. Merged bills joined through a phase the member signed count once.',
+    ),
   questions: z
     .int()
     .nonnegative()

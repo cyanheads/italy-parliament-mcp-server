@@ -1,7 +1,7 @@
 /** @fileoverview Exercise parliamentary identifiers, keysets, and upstream source handling. */
 
 import { Buffer } from 'node:buffer';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { readChambers } from '@/services/parliament/federation.js';
@@ -202,6 +202,175 @@ describe('federated SPARQL reads', () => {
     });
     expect(fetchFixture).toHaveBeenCalledTimes(2);
   });
+
+  const blockPage =
+    "<html><head><title>Request Rejected</title></head>\n<body>The requested URL was rejected. Please consult with your administrator.<br/><br/>\nYour support ID is fixture-support-id<br/><br/><a href='javascript:history.back();'>[Go Back]</a></body></html>";
+  const gatewayMessage =
+    'The camera endpoint’s gateway refused the query with a Request Rejected page.';
+  const rejectedReply = () =>
+    new Response(blockPage, { status: 200, headers: { 'content-type': 'text/plain' } });
+
+  it.each([
+    [
+      'a curated query',
+      false,
+      {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: {
+          chamber: 'camera',
+          reason: 'upstream_unavailable',
+          recovery: {
+            hint: 'The gateway refuses this query each time. Select the other chamber where supported.',
+          },
+        },
+      },
+    ],
+    [
+      'a raw query',
+      true,
+      {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          chamber: 'camera',
+          reason: 'upstream_rejected_query',
+          recovery: {
+            hint: 'See the query_constraints reference topic for accepted SPARQL syntax.',
+          },
+        },
+      },
+    ],
+  ])(
+    'reports a Camera gateway block page on %s as a refusal after one request',
+    async (_label, raw, expected) => {
+      fetchFixture.mockResolvedValueOnce(rejectedReply());
+      const failure = await select('camera', query, signal, { ttlMs: 0, raw }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(McpError);
+      const { code, message, data } = failure as McpError;
+      expect({ code, data }).toEqual(expected);
+      expect(message).toBe(
+        raw ? `The camera SPARQL endpoint refused the query. ${gatewayMessage}` : gatewayMessage,
+      );
+      expect(fetchFixture).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('degrades a both-chamber first page to the Senate half on a Camera block page', async () => {
+    fetchFixture.mockImplementation(async (url) =>
+      String(url).startsWith('https://dati.camera.it/')
+        ? rejectedReply()
+        : rows({ id: senateTerm }),
+    );
+    const result = await readChambers(['camera', 'senato'], true, signal, (chamber) =>
+      select(chamber, query, signal, { ttlMs: 0 }),
+    );
+    expect(result.completed).toEqual([
+      { chamber: 'senato', value: { variables: ['id'], rows: [{ id: senateTerm }] } },
+    ]);
+    expect(result.notices).toEqual([
+      {
+        code: 'partial_source_coverage',
+        chamber: 'camera',
+        reason: 'upstream_unavailable',
+        // A restart sends the same query, which the gateway refuses again.
+        message: `${gatewayMessage} Continue with the available source; the gateway refuses this query each time, so a restart returns the same refusal.`,
+      },
+    ]);
+    expect(fetchFixture).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps other plain-text 200 replies classified as invalid SPARQL JSON', async () => {
+    fetchFixture.mockResolvedValueOnce(
+      new Response('<html><head><title>Maintenance</title></head></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/plain' },
+      }),
+    );
+    await expect(select('camera', query, signal, { ttlMs: 0 })).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: 'The camera endpoint returned invalid SPARQL JSON.',
+      data: { chamber: 'camera', reason: 'upstream_invalid_response' },
+    });
+  });
+
+  it.each([
+    [
+      'a wait past the deadline',
+      [new Response('maintenance', { status: 503, headers: { 'retry-after': '3600' } })],
+      { retryAfter: 3600 },
+    ],
+    [
+      'the retried reply',
+      [
+        new Response(null, { status: 503, headers: { 'retry-after': '0' } }),
+        new Response(null, { status: 503, headers: { 'retry-after': '7' } }),
+      ],
+      { retryAfter: 7 },
+    ],
+    [
+      'no header on the retried reply',
+      [
+        new Response(null, { status: 503, headers: { 'retry-after': '0' } }),
+        new Response(null, { status: 503 }),
+      ],
+      {},
+    ],
+  ])('carries the published 503 Retry-After from %s', async (_label, replies, wait) => {
+    for (const reply of replies) fetchFixture.mockResolvedValueOnce(reply);
+    const failure = await select('camera', query, signal, { ttlMs: 0 }).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(McpError);
+    const { code, data } = failure as McpError;
+    expect({ code, data }).toEqual({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        chamber: 'camera',
+        reason: 'upstream_unavailable',
+        retryable: true,
+        recovery: {
+          hint: 'Retry when the chamber endpoint is available or select the other chamber where supported.',
+        },
+        status: 503,
+        ...wait,
+      },
+    });
+    expect(fetchFixture).toHaveBeenCalledTimes(replies.length);
+  });
+
+  it.each([
+    [false, JsonRpcErrorCode.InternalError, { chamber: 'camera', reason: 'template_error' }],
+    [
+      true,
+      JsonRpcErrorCode.ValidationError,
+      {
+        chamber: 'camera',
+        reason: 'upstream_rejected_query',
+        recovery: { hint: 'See the query_constraints reference topic for accepted SPARQL syntax.' },
+      },
+    ],
+  ])(
+    'classifies Virtuoso SP031 with raw %s as a deterministic refusal',
+    async (raw, code, data) => {
+      fetchFixture.mockResolvedValueOnce(
+        new Response('Virtuoso 37000 Error SP031: SPARQL compiler: confidential source text', {
+          status: 400,
+          headers: { 'content-type': 'text/plain' },
+        }),
+      );
+      const failure = await select('camera', query, signal, { ttlMs: 0, raw }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(McpError);
+      const error = failure as McpError;
+      expect({ code: error.code, data: error.data }).toEqual({ code, data });
+      expect(error.message).toBe(
+        'The camera SPARQL endpoint refused the query. Virtuoso SP031 query compilation error.',
+      );
+      expect(fetchFixture).toHaveBeenCalledOnce();
+    },
+  );
 
   it('honors a zero-second Retry-After on 503 without retrying a 429', async () => {
     fetchFixture.mockResolvedValueOnce(

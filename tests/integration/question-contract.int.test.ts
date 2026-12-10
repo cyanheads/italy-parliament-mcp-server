@@ -94,7 +94,7 @@ it('treats blank Camera-only text as unset and preserves a continuation with omi
   installSparqlFixture((query) => {
     if (!query.includes('SELECT DISTINCT ?act ?number')) return [];
     expect(query).not.toContain('ocd:destinatario');
-    const remaining = query.includes('STR(?act)<') ? ids.slice(1) : ids;
+    const remaining = query.includes('?actKey<') ? ids.slice(1) : ids;
     return remaining.map((id) => ({
       act: act(id),
       number: literal(id),
@@ -155,7 +155,7 @@ it.each(['INTERPELLANZA', 'Interpellanza', 'interpellanza'])(
       const matches =
         query.includes('LCASE(STR(?kind))="interpellanza"') ||
         query.includes(`FILTER(STR(?kind)="${kind}")`);
-      if (!matches || (cameraAct && query.includes('STR(?act)<'))) return [];
+      if (!matches || (cameraAct && query.includes('?actKey<'))) return [];
       return [
         {
           act: uri(
@@ -241,7 +241,7 @@ it('binds only the Camera roots being hydrated at the cap and on continuation', 
     expect(chamber).toBe('camera');
     if (query.includes('SELECT DISTINCT ?act ?number')) {
       expect(query).toContain('LIMIT 101');
-      const selected = query.includes(`STR(?act)<"${act('aic2_1004_19')}"`)
+      const selected = query.includes(`?actKey<"${act('aic2_1004_19')}"`)
         ? ids.slice(100)
         : ids.slice(0, 101);
       return selected.map((id) => ({
@@ -255,7 +255,7 @@ it('binds only the Camera roots being hydrated at the cap and on continuation', 
     const selection = /VALUES \?act \{ ([^}]+) \}/u.exec(query)?.[1];
     expect(selection, query).toBeDefined();
     const selected = (selection ?? '').split(' ');
-    const projection = /SELECT DISTINCT (.+?) FROM/u.exec(query)?.[1] ?? '';
+    const projection = /SELECT DISTINCT (.+?) WHERE/u.exec(query)?.[1] ?? '';
     hydratedByQuery.set(projection, [...(hydratedByQuery.get(projection) ?? []), ...selected]);
     if (projection === '?act ?title ?done ?relation ?reference ?creator') {
       expect(query).toContain(
@@ -424,8 +424,8 @@ it('finds acts by a co-signer, returns the first signer, and continues past an e
       expect(query).toContain('ocd:primo_firmatario|ocd:altro_firmatario');
       expect(query).toContain('deputato.rdf/d302021_');
       expect(query).toContain('FILTER(STR(?done)="0")');
-      if (query.includes(`STR(?act)<"${older}"`)) return [];
-      if (query.includes(`STR(?act)<"${recent}"`)) return [root(older, '00997')];
+      if (query.includes(`?actKey<"${older}"`)) return [];
+      if (query.includes(`?actKey<"${recent}"`)) return [root(older, '00997')];
       return [root(recent, '00998'), root(older, '00997')];
     }
     const ids = [recent, older].filter((id) => query.includes(`<${id}>`));

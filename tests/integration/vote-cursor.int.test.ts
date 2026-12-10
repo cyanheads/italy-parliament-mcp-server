@@ -21,7 +21,9 @@ const senateVote = `${senate}votazione/19-481-1`;
 afterEach(() => vi.unstubAllGlobals());
 
 function isDiscovery(query: string) {
-  return query.includes('SELECT (MAX(?leg) AS ?term)') || query.includes('SELECT ?term FROM');
+  return (
+    query.includes('SELECT (MAX(?leg) AS ?term)') || query.includes('SELECT ?term WHERE { GRAPH')
+  );
 }
 
 function fixture() {
@@ -42,7 +44,7 @@ function fixture() {
     if (query.includes(' AS ?orderDate')) {
       const votes = upper
         ? [senateVote]
-        : query.includes('STR(?v) <')
+        : query.includes('?voteKey <')
           ? cameraVotes.slice(1)
           : cameraVotes;
       return votes.map((v) => ({
@@ -50,7 +52,7 @@ function fixture() {
         orderDate: literal(upper ? '2026-10-01' : '20261002'),
       }));
     }
-    if (query.includes('COUNT(DISTINCT ?v)'))
+    if (query.includes(upper ? 'COUNT(DISTINCT ?v)' : '?position (SUM(1) AS ?count)'))
       return upper
         ? [{ published, count: literal('1') }]
         : [{ position: literal('for'), count: literal('2') }];

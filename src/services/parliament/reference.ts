@@ -3,6 +3,7 @@
 import { Buffer } from 'node:buffer';
 import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
+import { cameraWhere, chamberWhere, ifBound } from './camera-sparql.js';
 import { partialCoverageSchema } from './federation.js';
 import {
   cameraLegislatureBase,
@@ -86,7 +87,7 @@ function fromCameraTerm(value: string): Legislature | undefined {
 export async function currentLegislature(chamber: Chamber, signal: AbortSignal): Promise<number> {
   const text =
     chamber === 'camera'
-      ? `SELECT ?term FROM <${ocd}> WHERE { ?term a ocd:legislatura; ocd:startDate ?start . FILTER(STRSTARTS(STR(?term), ${rdfLiteral(`${cameraLegislatureBase}repubblica_`)})) } ORDER BY DESC(?start) LIMIT 1`
+      ? `SELECT ?term ${cameraWhere(`?term a ocd:legislatura; ocd:startDate ?start . FILTER(STRSTARTS(STR(?term), ${rdfLiteral(`${cameraLegislatureBase}repubblica_`)}))`)} ORDER BY DESC(?start) LIMIT 1`
       : 'SELECT (MAX(?leg) AS ?term) WHERE { ?act a osr:Ddl; osr:legislatura ?leg . }';
   const { rows } = await select(chamber, `${prefixes} ${text}`, signal, { ttlMs });
   const rawTerm = rows[0]?.term?.value;
@@ -128,9 +129,9 @@ function organizations(chamber: Chamber, topic: 'groups' | 'committees'): Patter
     terms: [
       'STR(?id)',
       'STR(?name)',
-      'COALESCE(STR(?start), "")',
-      'COALESCE(STR(?end), "")',
-      'COALESCE(STR(?abbr), "")',
+      ifBound('?start'),
+      ifBound('?end'),
+      ifBound('?abbr'),
       'STR(?term)',
     ],
   };
@@ -223,7 +224,6 @@ async function fetchPage(
     : vocabulary(chamber, topic, legislature);
   const aliases = ['?k0', '?k1', '?k2', '?k3', '?k4', '?k5'];
   const projection = terms.map((term, index) => `(${term} AS ${aliases[index]})`).join(' ');
-  const graph = chamber === 'camera' ? `FROM <${ocd}>` : '';
   const filter = legislature !== undefined ? termFilter(chamber, organization, legislature) : '';
   const continuation =
     after &&
@@ -234,7 +234,8 @@ async function fetchPage(
       if (!remaining) return `${alias} ${chamber > after.chamber ? '>=' : '>'} ${literal}`;
       return `${alias} > ${literal} || (${alias} = ${literal} && (${remaining}))`;
     }, '');
-  const text = `${prefixes} SELECT DISTINCT ${aliases.join(' ')} ${graph} WHERE { { SELECT DISTINCT ${projection} WHERE { ${body} ${filter} } } ${continuation ? `FILTER(${continuation})` : ''} } ORDER BY ${aliases.join(' ')} LIMIT ${limit}`;
+  const outer = `{ SELECT DISTINCT ${projection} WHERE { ${body} ${filter} } } ${continuation ? `FILTER(${continuation})` : ''}`;
+  const text = `${prefixes} SELECT DISTINCT ${aliases.join(' ')} ${chamberWhere(chamber, outer)} ORDER BY ${aliases.join(' ')} LIMIT ${limit}`;
   const { rows } = await select(chamber, text, signal, { ttlMs });
   return rows.map((row) => {
     const sort = sortable.safeParse(aliases.map((alias) => row[alias.slice(1)]?.value));

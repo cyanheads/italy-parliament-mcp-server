@@ -90,7 +90,7 @@ Linked open data from Italy’s two parliamentary chambers, the Camera dei deput
 ### `itparl_get_member` <sub>tool</sub>
 
 - `member_id` (including historical Camera IDs such as `camera:pr4189`) or an official member URI. Returns biography, `mandates`, `group_adhesions`, `committee_memberships`, and Camera `government_posts`, or `found: false`
-- `legislature` adds `activity`: distinct bills signed as first signatory or co-signatory, oversight acts signed, and vote counts by position
+- `legislature` adds `activity`: distinct bills signed as first signatory or co-signatory (merged bills joined through a phase the member signed count once), oversight acts signed, and vote counts by position
 
 ---
 
@@ -137,7 +137,7 @@ Parliament-specific:
 Agent-friendly output:
 
 - Coverage in the response: `notices` carry machine-readable codes for coverage gaps, ignored blank filters, clamped limits, and empty results, often with the `itparl_list_reference` topic to read next; `legislature_applied` and `limit_applied` echo what the server used
-- Graceful partial failure: when one chamber fails during a two-chamber search, the first page returns the other chamber’s results with a `partial_source_coverage` notice naming the missing chamber and the reason. Restart without a cursor to retry both
+- Graceful partial failure: when one chamber fails during a two-chamber search, the first page returns the other chamber’s results with a `partial_source_coverage` notice naming the missing chamber and the reason. Restart without a cursor to retry both. `itparl_get_bill` degrades the same way for its votes: when the Camera vote read fails on a call without a cursor, the bill returns with its Senate votes and a `partial_source_coverage` notice for `camera`, and `sources` lists only the chambers that contributed
 - Filter-bound pagination: searches return 25 rows by default, and `next_cursor` carries the filters and contributing chambers, so a cursor sent with different filters fails as `invalid_cursor`
 - Discriminated results: `found: true | false` on bill, vote, and member lookups, and typed error reasons (`invalid_selector`, `invalid_cursor`, `upstream_timeout`, `upstream_rate_limited`, …) to branch on
 

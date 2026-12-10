@@ -1,6 +1,7 @@
 /** @fileoverview Hydrate published member biographies and independent membership timelines. */
 
 import { z } from 'zod';
+import { cameraWhere } from './camera-sparql.js';
 import { cameraText } from './camera-text.js';
 import {
   cameraLegislatureBase,
@@ -13,7 +14,6 @@ import {
 } from './identifiers.js';
 import {
   cameraDeputy,
-  cameraGraph,
   type MemberIds,
   memberRows,
   memberValues,
@@ -63,7 +63,11 @@ export const membershipSchema = z
     chamber: z.enum(['camera', 'senato']).describe('Organization chamber.'),
     legislature: legislatureSchema.describe('Published legislature.'),
     key: z.string().describe('Chamber-qualified organization key.'),
-    name: z.string().describe('Organization name applicable during the membership.'),
+    name: z
+      .string()
+      .describe(
+        'Organization name in force over the row dates. A Senate organization renamed during the membership has one row per name.',
+      ),
     role: z.string().optional().describe('Published membership role.'),
     ...dates,
   })
@@ -214,7 +218,7 @@ function selectPeople(
   }
   return memberRows(
     chamber,
-    `SELECT DISTINCT ?person ${fields} FROM <${cameraGraph}> WHERE { VALUES ?person { ${memberValues(ids)} } ${body} } ORDER BY ?person ${fields}`,
+    `SELECT DISTINCT ?person ${fields} ${cameraWhere(`VALUES ?person { ${memberValues(ids)} } ${body}`)} ORDER BY ?person ${fields}`,
     signal,
   );
 }
@@ -223,7 +227,67 @@ function dedupe<T>(rows: T[]): T[] {
   return [...new Map(rows.map((row) => [JSON.stringify(row), row])).values()];
 }
 
+/** A name an organization carried, with the dates its row covers. */
+interface NamePeriod {
+  end: string | undefined;
+  name: string;
+  start: string | undefined;
+}
+
+/** Rows of one adhesion share its organization, legislature, role, and dates. */
+function adhesionKey(row: Row): string {
+  return JSON.stringify([
+    row.org?.value,
+    row.term?.value,
+    row.role?.value,
+    row.start?.value,
+    row.end?.value,
+  ]);
+}
+
+/**
+ * Split an adhesion at its organization's renames: one row per name in force, in published start
+ * order, with consecutive periods under one title merged. The first row keeps the adhesion's start
+ * and the last its end; at each rename the outgoing row ends on its name's published end and the
+ * next starts on its name's published start.
+ */
+function renamePeriods(
+  start: string | undefined,
+  end: string | undefined,
+  names: readonly (NamePeriod & { start: string })[],
+): NamePeriod[] {
+  const periods: NamePeriod[] = [];
+  const ordered = names.toSorted(
+    (a, b) =>
+      a.start.localeCompare(b.start) ||
+      (a.end ?? '9999-12-31').localeCompare(b.end ?? '9999-12-31') ||
+      a.name.localeCompare(b.name),
+  );
+  for (const { name, start: from, end: to } of ordered) {
+    const previous = periods.at(-1);
+    if (previous?.name !== name) periods.push({ name, start: from, end: to });
+    // A repeated title extends the period it continues; an open end stays open.
+    else if (previous.end && (!to || to > previous.end)) previous.end = to;
+  }
+  return periods.map((period, index) => ({
+    name: period.name,
+    start: index === 0 ? start : period.start,
+    end: index === periods.length - 1 ? end : period.end,
+  }));
+}
+
 function memberships(chamber: Chamber, rows: Row[], mandates: Mandate[]): Membership[] {
+  // Senate names carry their own dates; an undated name (Camera titles, labels) spans its row.
+  const renames = Map.groupBy(
+    rows.flatMap((row) => {
+      const name = row.name?.value;
+      const start = isoDate(row.nameStart?.value);
+      if (!name || !start) return [];
+      const end = isoDate(row.nameEnd?.value);
+      return [{ adhesion: adhesionKey(row), name: organizationName(chamber, name), start, end }];
+    }),
+    ({ adhesion }) => adhesion,
+  );
   return dedupe(
     rows.flatMap((row) => {
       const org = row.org?.value;
@@ -240,14 +304,22 @@ function memberships(chamber: Chamber, rows: Row[], mandates: Mandate[]): Member
       const terms =
         term === undefined ? [...new Set(related.map(({ legislature }) => legislature))] : [term];
       const role = row.role?.value;
-      return terms.map((legislature) => ({
-        chamber,
-        legislature,
-        key: `${chamber}:${org.slice(org.lastIndexOf('/') + 1)}`,
-        name: organizationName(chamber, name),
-        ...(role && { role }),
-        ...interval(row),
-      }));
+      // Every dated row of an adhesion yields the same periods; dedupe keeps the first set.
+      const named = isoDate(row.nameStart?.value) && renames.get(adhesionKey(row));
+      const periods = named
+        ? renamePeriods(start_on, end_on, named)
+        : [{ name: organizationName(chamber, name), start: start_on, end: end_on }];
+      return terms.flatMap((legislature) =>
+        periods.map((period) => ({
+          chamber,
+          legislature,
+          key: `${chamber}:${org.slice(org.lastIndexOf('/') + 1)}`,
+          name: period.name,
+          ...(role && { role }),
+          ...(period.start && { start_on: period.start }),
+          ...(period.end && { end_on: period.end }),
+        })),
+      );
     }),
   );
 }
@@ -268,7 +340,11 @@ export async function memberProfiles(
   const mandateFields = '?mandate ?term ?start ?end';
   const mandateDates = chamber === 'camera' ? cameraMandateDates : senateMandateDates;
   const mandateDetails = chamber === 'camera' ? cameraMandateDetails : senateMandateDetails;
-  const fields = '?org ?term ?name ?label ?role ?start ?end';
+  // Senate organization names carry their own dates, which split a renamed membership.
+  const fields =
+    chamber === 'senato'
+      ? '?org ?term ?name ?label ?role ?start ?end ?nameStart ?nameEnd'
+      : '?org ?term ?name ?label ?role ?start ?end';
   const groupFields =
     chamber === 'senato' && !detail ? '?org ?term ?name ?label ?start ?end' : fields;
   const groupRole =

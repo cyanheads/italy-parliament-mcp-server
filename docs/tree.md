@@ -1,6 +1,6 @@
 # italy-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 22:32:55
+Generated on: 2026-12-10 09:04:50
 
 ```text
 italy-parliament-mcp-server/
@@ -160,7 +160,9 @@ italy-parliament-mcp-server/
 │   │       ├── bill-schema.ts
 │   │       ├── blank-filters.ts
 │   │       ├── camera-bills.ts
+│   │       ├── camera-sparql.ts
 │   │       ├── camera-text.ts
+│   │       ├── deadline.ts
 │   │       ├── debate-queries.ts
 │   │       ├── debate-records.ts
 │   │       ├── debate-schema.ts
@@ -195,14 +197,19 @@ italy-parliament-mcp-server/
 │   ├── integration/
 │   │   ├── bill-contract.int.test.ts
 │   │   ├── blank-search-filters.int.test.ts
+│   │   ├── camera-gateway-guard.int.test.ts
+│   │   ├── camera-gateway-guard.ts
+│   │   ├── camera-gateway-probes.json
 │   │   ├── camera-history-contract.int.test.ts
 │   │   ├── camera-text.int.test.ts
 │   │   ├── debate-contract.int.test.ts
 │   │   ├── member-contract.int.test.ts
 │   │   ├── parliament-contract-fixture.ts
+│   │   ├── published-forms.int.test.ts
 │   │   ├── query-sparql-contract.int.test.ts
 │   │   ├── question-contract.int.test.ts
 │   │   ├── reference-contract.int.test.ts
+│   │   ├── senate-bill-collections.int.test.ts
 │   │   ├── senate-iter-membership.int.test.ts
 │   │   ├── upstream-protocol.int.test.ts
 │   │   ├── vote-contract.int.test.ts
@@ -210,7 +217,8 @@ italy-parliament-mcp-server/
 │   │   └── vote-selection.int.test.ts
 │   └── services/
 │       └── parliament/
-│           └── foundation.test.ts
+│           ├── foundation.test.ts
+│           └── published-values.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

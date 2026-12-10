@@ -1,8 +1,8 @@
 /** @fileoverview Search, look up and count electronic votes across Italy's Parliament. */
 
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
-import { readChambers } from './federation.js';
+import { partialCoverageSchema, readChambers } from './federation.js';
 import {
   type Legislature,
   legislatureSchema,
@@ -10,6 +10,8 @@ import {
   parseBillKey,
   parseMemberId,
   parseVoteKey,
+  type UnreadBillLink,
+  unreadBillLinkNotices,
 } from './identifiers.js';
 import { type MemberIds, resolveMemberIds } from './member-crosswalk.js';
 import {
@@ -26,12 +28,14 @@ import { legislatures } from './reference-data.js';
 import {
   type Chamber,
   chamberSchema,
+  partialFailureReason,
   sourcesFor,
   type UpstreamPartialReason,
   upstreamPartialReason,
 } from './sparql-client.js';
 import {
   type BillPhase,
+  cameraVoteMatch,
   combineCounts,
   compareVoteRoots,
   invalidVoteData,
@@ -231,7 +235,7 @@ async function loadVotePage(
           signal,
           preferredBills,
         );
-        const byKey = new Map(records.map(({ row }) => [row.key, row]));
+        const byKey = new Map(records.map((record) => [record.row.key, record]));
         if (
           byKey.size !== keys.length ||
           (memberRequested && records.some(({ row }) => row.position === undefined))
@@ -248,14 +252,16 @@ async function loadVotePage(
       continue;
     }
     const covered = contributors.map(({ chamber }) => chamber);
-    const items = page.items.map(({ key }) => {
+    const records = page.items.map(({ key }) => {
       const chamber = parseVoteKey(key).chamber;
-      const row = resolved.completed.find((entry) => entry.chamber === chamber)?.value.get(key);
-      if (!row) throw invalidVoteData(chamber);
-      return row;
+      const record = resolved.completed.find((entry) => entry.chamber === chamber)?.value.get(key);
+      if (!record) throw invalidVoteData(chamber);
+      return record;
     });
     return {
-      items,
+      items: records.map(({ row }) => row),
+      // Kept apart from coverage notices, which a cursor replays on later pages.
+      unreadBills: records.flatMap(({ unreadBills }) => unreadBills),
       covered,
       notices,
       last: page.hasMore ? page.items.at(-1) : undefined,
@@ -372,7 +378,7 @@ export async function searchVotes(
     after?.memberNotices ??
     planned.find(({ chamber }) => requested && chamber !== requested.chamber)?.notices ??
     [];
-  notices.push(...coverage, ...memberNotices);
+  notices.push(...coverage, ...memberNotices, ...unreadBillLinkNotices(page.unreadBills));
   if (
     page.covered.includes('camera') &&
     filter.outcome &&
@@ -458,6 +464,7 @@ export async function getVote(
       code: 'sitting_publication_gap',
       message: 'The vote points to a sitting record that is not yet published.',
     });
+  notices.push(...unreadBillLinkNotices(record.unreadBills));
   return {
     found: true,
     ...record.row,
@@ -497,9 +504,34 @@ type BillVotes = {
   key_votes: VoteRow[];
   all_votes?: { items: VoteRow[]; limit_applied: number; next_cursor: string | null };
   notices: Notice[];
+  /** Chambers whose votes were read, in chamber order. */
+  covered: Chamber[];
 };
+type PartialCoverage = z.infer<typeof partialCoverageSchema>;
 
-/** Resolve final, confidence, and optional paged votes against every phase of a bill. */
+/** Report the Camera votes a cursor-free read left out, on that page and every continuation. */
+function cameraVotesOmitted({ reason }: PartialCoverage): Notice {
+  return {
+    code: 'partial_source_coverage',
+    chamber: 'camera',
+    reason,
+    message:
+      'Camera votes could not be read, so these bill votes come from the Senate only. Restart without a cursor to retry both chambers.',
+  };
+}
+
+/** The upstream reason a Camera vote read failed for, when its votes may be left out. */
+function cameraFailureReason(error: unknown, signal: AbortSignal) {
+  return error instanceof McpError && error.data?.chamber === 'camera'
+    ? partialFailureReason(error, signal)
+    : undefined;
+}
+
+/**
+ * Resolve final, confidence, and optional paged votes against every phase of a bill. On a read
+ * without a cursor, an upstream failure of the Camera vote read leaves Camera's votes out with a
+ * partial_source_coverage notice, and the continuation cursor keeps them out.
+ */
 export async function findBillVotes(
   identity: {
     legislature: Legislature;
@@ -520,7 +552,7 @@ export async function findBillVotes(
         options.cursor,
         billTool,
         cursorFilter,
-        cameraFallback ? billCameraVoteCursor : rootSchema,
+        cameraFallback ? billCameraVoteCursor : billVoteCursor,
       )
     : undefined;
   if (after && parseVoteKey(after.key).legislature !== term)
@@ -529,54 +561,97 @@ export async function findBillVotes(
     return {
       key_votes: [],
       notices: [...notices, historicalCoverage],
+      covered: [],
       ...(options.all_votes ? { all_votes: { items: [], limit_applied, next_cursor: null } } : {}),
     };
-  const plans = (cameraFallback ? (['camera'] as const) : chambers).map((chamber) => ({
-    chamber,
-    notices: [],
-  }));
-  const keys: VoteRow[] = [];
-  let last: VoteRoot | undefined;
-  do {
-    const page = await loadVotePage(
-      plans,
-      { term, kinds: ['final', 'confidence'], phases },
-      100,
-      last,
-      false,
-      false,
-      signal,
-    );
-    keys.push(...page.items);
-    last = page.last;
-  } while (last);
+  let omitted = after && 'coverage' in after ? after.coverage : undefined;
+  const cameraCanMatch = Object.values(cameraVoteMatch(phases)).some((list) => list.length);
+  /**
+   * The Senate reads first, so a Senate failure surfaces as itself. A bill with no Camera phase
+   * reads the Senate alone: no Camera vote can match it.
+   */
+  const readVotes = async (readFrom: readonly Chamber[]) => {
+    const covered = new Set<Chamber>();
+    const readPage = async (filter: VoteFilters, limit: number, from: VoteRoot | undefined) => {
+      const page = await loadVotePage(
+        readFrom.map((chamber) => ({ chamber, notices: [] })),
+        filter,
+        limit,
+        from,
+        false,
+        false,
+        signal,
+      );
+      for (const chamber of page.covered) covered.add(chamber);
+      return page;
+    };
+    const keys: VoteRow[] = [];
+    const unreadBills: UnreadBillLink[] = [];
+    let last: VoteRoot | undefined;
+    do {
+      const page = await readPage({ term, kinds: ['final', 'confidence'], phases }, 100, last);
+      keys.push(...page.items);
+      unreadBills.push(...page.unreadBills);
+      last = page.last;
+    } while (last);
+    const page = options.all_votes
+      ? await readPage({ term, phases }, limit_applied, after)
+      : undefined;
+    unreadBills.push(...(page?.unreadBills ?? []));
+    return { keys, unreadBills, page, covered };
+  };
+  const readFrom: readonly Chamber[] = cameraFallback
+    ? ['camera']
+    : omitted || !cameraCanMatch
+      ? ['senato']
+      : ['senato', 'camera'];
+  let read: Awaited<ReturnType<typeof readVotes>>;
+  try {
+    read = await readVotes(readFrom);
+  } catch (error) {
+    const reason =
+      !options.cursor && readFrom.length === 2 ? cameraFailureReason(error, signal) : undefined;
+    if (!reason) throw error;
+    /**
+     * A Camera read failed part-way, possibly after Camera key votes were read: reread every vote
+     * from the Senate, so key_votes and all_votes cover the same chambers on this page and on
+     * every continuation. Senate pages already read are served from the cache.
+     */
+    omitted = { code: 'partial_source_coverage', chamber: 'camera', reason };
+    read = await readVotes(['senato']);
+  }
+  const { keys, unreadBills, page, covered } = read;
   if (!cameraFallback) notices.push(senateKindNotice());
-  if (!options.all_votes) return { key_votes: keys, notices };
-  const page = await loadVotePage(
-    plans,
-    { term, phases },
-    limit_applied,
-    after,
-    false,
-    false,
-    signal,
-  );
+  notices.push(...unreadBillLinkNotices(unreadBills));
+  if (omitted) notices.push(cameraVotesOmitted(omitted));
   return {
     key_votes: keys,
-    all_votes: {
-      items: page.items,
-      limit_applied,
-      next_cursor: page.last
-        ? encodeCursor(billTool, cursorFilter, {
-            ...page.last,
-            ...(cameraFallback && { cameraFallback }),
-            ...(cameraFallbackReason && { cameraFallbackReason }),
-          })
-        : null,
-    },
     notices,
+    covered: chambers.filter((chamber) => covered.has(chamber)),
+    ...(page && {
+      all_votes: {
+        items: page.items,
+        limit_applied,
+        next_cursor: page.last
+          ? encodeCursor(billTool, cursorFilter, {
+              ...page.last,
+              ...(cameraFallback && { cameraFallback }),
+              ...(cameraFallbackReason && { cameraFallbackReason }),
+              ...(omitted && { coverage: omitted }),
+            })
+          : null,
+      },
+    }),
   };
 }
+
+/** A bill vote continuation; one whose first page left Camera out stays on the Senate. */
+const billVoteCursor = rootSchema
+  .extend({ coverage: partialCoverageSchema.optional() })
+  .refine(
+    ({ key, coverage }) =>
+      !coverage || (coverage.chamber === 'camera' && key.startsWith('senato:')),
+  );
 
 const billCameraVoteCursor = rootSchema
   .extend({

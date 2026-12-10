@@ -27,6 +27,7 @@ import {
   readCameraBills,
   searchCameraBills,
 } from './camera-bills.js';
+import { withinDeadline } from './deadline.js';
 import { readChambers } from './federation.js';
 import {
   cameraBillNumberPattern,
@@ -100,6 +101,14 @@ function cameraFallbackNotice(reason: UpstreamPartialReason = 'upstream_unavaila
     reason,
     message:
       'The Senate source could not complete the bill request. Only Camera records are covered. Restart without a cursor to retry Senate.',
+  };
+}
+
+/** Report a Camera phase whose number Camera act URIs cannot express, so no Camera record was read. */
+export function cameraPhaseNotLookedUp(key: string, fromSenateIndex = false): Notice {
+  return {
+    code: 'camera_phase_not_looked_up',
+    message: `Camera's identifier for ${key} is unknown, so its Camera records were not looked up.${fromSenateIndex ? ' The phase is shown as recorded in the Senate index.' : ''}`,
   };
 }
 
@@ -477,8 +486,13 @@ export async function lookupBill(
   }
 
   if (parsed.chamber === 'camera' && term !== undefined) {
-    sources.push('camera');
     if (!modernTerm(term)) notices.push(cameraOnlyNotice(term));
+    if (!parsed.uri) {
+      notices.push(cameraPhaseNotLookedUp(key));
+      if (unavailable !== undefined) throw unavailable;
+      return { key, sources, notices, identity: null };
+    }
+    sources.push('camera');
     const cameraFallback = fallback === 'pin' || unavailable !== undefined;
     if (cameraFallback) notices.push(cameraFallbackNotice(cameraFallbackReason));
     const phases = [...(await readCameraBills([key], signal)).values()];
@@ -508,7 +522,9 @@ async function hydrateBill(identity: BillIdentity, signal: AbortSignal) {
   const notices = [...identity.notices];
   const law = iterLaw(phases);
   const cameraKeys = phases.filter((phase) => phase.chamber === 'camera').map(({ key }) => key);
-  if (cameraKeys.length && !sources.includes('camera')) sources.push('camera');
+  // Camera contributes a record read only for a phase its act URIs can express.
+  if (cameraKeys.some((key) => parseBillKey(key).uri) && !sources.includes('camera'))
+    sources.push('camera');
   const readCameraDetails = async () => {
     const cameras = iter_id
       ? await readCameraBills(cameraKeys, signal)
@@ -529,10 +545,14 @@ async function hydrateBill(identity: BillIdentity, signal: AbortSignal) {
     if (phase.chamber !== 'camera') return indexed;
     const local = cameraByKey.get(phase.key);
     if (!local) {
-      notices.push({
-        code: 'camera_phase_unpublished',
-        message: `Camera has no published record for ${phase.key}. The phase is shown as recorded in the Senate index.`,
-      });
+      notices.push(
+        parseBillKey(phase.key).uri
+          ? {
+              code: 'camera_phase_unpublished',
+              message: `Camera has no published record for ${phase.key}. The phase is shown as recorded in the Senate index.`,
+            }
+          : cameraPhaseNotLookedUp(phase.key, true),
+      );
       return indexed;
     }
     return {
@@ -543,7 +563,12 @@ async function hydrateBill(identity: BillIdentity, signal: AbortSignal) {
       ...(local.page_url && { page_url: local.page_url }),
       texts: uniqueRecords([...(indexed.texts ?? []), ...(local.texts ?? [])]),
       signatories: uniqueRecords([...(indexed.signatories ?? []), ...(local.signatories ?? [])]),
-      rapporteurs: uniqueRecords([...(indexed.rapporteurs ?? []), ...(local.rapporteurs ?? [])]),
+      /**
+       * The Senate index names a Camera phase's rapporteurs only by label (`On. <name>`), copies
+       * of Camera's own appointments: the Camera record wins when it lists any, so no appointment
+       * appears twice under two spellings.
+       */
+      rapporteurs: local.rapporteurs?.length ? local.rapporteurs : (indexed.rapporteurs ?? []),
       referrals: uniqueRecords([...(indexed.referrals ?? []), ...(local.referrals ?? [])]),
     };
   });
@@ -557,8 +582,32 @@ async function hydrateBill(identity: BillIdentity, signal: AbortSignal) {
   };
 }
 
+/** One deadline across a bill read: lookup, hydration, the vote walk, and any Camera-key fallback. */
+const billReadBudgetMs = 50_000;
+
+/**
+ * Read a bill and its votes under one deadline inside the 60 s client timeout. Throws
+ * upstream_timeout when it expires; caller cancellation propagates unchanged.
+ */
+export function getBill(
+  selector: BillSelector,
+  options: Parameters<typeof findBillVotes>[1],
+  signal: AbortSignal,
+) {
+  return withinDeadline(
+    signal,
+    billReadBudgetMs,
+    {
+      message: `The bill and its votes did not finish loading within ${billReadBudgetMs / 1000} s.`,
+      recovery:
+        'Retry the bill later. Completed source reads are cached, so a retry repeats only the reads that did not finish.',
+    },
+    (bounded) => readBill(selector, options, bounded),
+  );
+}
+
 /** Read a bill and its votes, retaining the Camera phase if optional Senate detail fails. */
-export async function getBill(
+async function readBill(
   selector: BillSelector,
   options: Parameters<typeof findBillVotes>[1],
   signal: AbortSignal,
@@ -589,7 +638,7 @@ export async function getBill(
     };
   }
   const readDetails = async (bill: BillIdentity) => {
-    const [details, votes] = await Promise.all([
+    const [details, { covered, ...votes }] = await Promise.all([
       hydrateBill(bill, signal),
       findBillVotes(bill, options, signal),
     ]);
@@ -600,7 +649,9 @@ export async function getBill(
       next_cursor: votes.all_votes?.next_cursor ?? null,
       notices: [...details.notices, ...votes.notices],
       sources: sourcesFor(
-        modernTerm(bill.legislature) && !bill.cameraFallback ? chambers : details.sources,
+        chambers.filter(
+          (chamber) => details.sources.includes(chamber) || covered.includes(chamber),
+        ),
       ),
     };
   };
@@ -621,7 +672,44 @@ export interface BillActivity {
   first_signatory: number;
 }
 
-/** Count distinct signed iters, with first-signatory credit ahead of co-signature credit. */
+interface Signature {
+  /** Senate iter URI, or the key or URI of a Camera act outside the Senate index. */
+  bill: string;
+  first: boolean;
+  /** Term-qualified key of the signed phase, which joins every iter that shares it. */
+  phase?: string;
+}
+
+/** Count bills joined transitively by shared signed phases, first-signed when any signature is. */
+function distinctSignedBills(signatures: readonly Signature[]): BillActivity {
+  const parent = new Map<string, string>();
+  const find = (node: string): string => {
+    const next = parent.get(node);
+    if (next === undefined) return node;
+    const top = find(next);
+    parent.set(node, top);
+    return top;
+  };
+  for (const { bill, phase } of signatures) {
+    if (!phase) continue;
+    const joined = find(bill);
+    const shared = find(phase);
+    if (joined !== shared) parent.set(joined, shared);
+  }
+  const bills = new Map<string, boolean>();
+  for (const { bill, first } of signatures) {
+    const joined = find(bill);
+    bills.set(joined, bills.get(joined) === true || first);
+  }
+  const first_signatory = [...bills.values()].filter(Boolean).length;
+  return { first_signatory, co_signatory: bills.size - first_signatory };
+}
+
+/**
+ * Count distinct signed bills, with first-signatory credit ahead of co-signature credit. Merged
+ * bills share their downstream phases, so iters joined through a phase the member signed count as
+ * one bill. The Senate flags first signatories only: an unflagged Senate signature co-signs.
+ */
 export async function countSignedBills(
   ids: MemberIds,
   term: Legislature,
@@ -632,10 +720,11 @@ export async function countSignedBills(
     ids.camera ? cameraSignedBills(ids.camera, term, signal) : new Map<string, boolean>(),
     ids.senato && modernTerm(term) ? senateSignedBills(term, { member: ids.senato }, signal) : [],
   ]);
-  const counts = new Map<string, boolean>();
-  for (const { root, first } of senate) {
-    if (first !== undefined) counts.set(root, counts.get(root) === true || first);
-  }
+  const signatures: Signature[] = senate.map(({ root, phase, first }) => ({
+    bill: root,
+    phase: `${term}:${phase}`,
+    first: first === true,
+  }));
   if (modernTerm(term)) {
     const cameraByKey = new Map<string, boolean>();
     for (const [uri, first] of camera) {
@@ -650,15 +739,14 @@ export async function countSignedBills(
       for (const { root, phase } of await senateSignedBills(term, { cameraPhases }, signal)) {
         const key = parseBillKey(`${term}:${phase}`).key;
         if (!key || !cameraByKey.has(key)) invalidBillData('senato');
-        counts.set(root, counts.get(root) === true || cameraByKey.get(key) === true);
+        signatures.push({ bill: root, phase: key, first: cameraByKey.get(key) === true });
         linked.add(key);
       }
     }
     for (const key of linked) cameraByKey.delete(key);
-    for (const [key, first] of cameraByKey) counts.set(key, first);
+    for (const [key, first] of cameraByKey) signatures.push({ bill: key, first });
   } else {
-    for (const [uri, first] of camera) counts.set(uri, first);
+    for (const [uri, first] of camera) signatures.push({ bill: uri, first });
   }
-  const first_signatory = [...counts.values()].filter(Boolean).length;
-  return { first_signatory, co_signatory: counts.size - first_signatory };
+  return distinctSignedBills(signatures);
 }

@@ -1,5 +1,6 @@
 /** @fileoverview Published ballot positions and group membership on the vote date. */
 
+import { ifBound } from './camera-sparql.js';
 import {
   cameraDeputyPrefix,
   type MemberId,
@@ -52,6 +53,11 @@ function interval(start: string, end: string, date: string) {
   return `FILTER(STR(?${start}) <= ${date} && (!BOUND(?${end}) || STR(?${end}) = "" || STR(?${end}) >= ${date}))`;
 }
 
+/** The Camera gateway refuses comparison chains over STR(…) results, so the days are bound first. */
+function cameraInterval(date: string) {
+  return `BIND(STR(?start) AS ?startDay) BIND(${ifBound('?end')} AS ?endDay) FILTER(?startDay <= ${date} && (?endDay = "" || ?endDay >= ${date}))`;
+}
+
 async function voteGroups(vote: VoteKey, date: string, signal: AbortSignal) {
   const camera = vote.chamber === 'camera';
   const value = rdfLiteral(camera ? date.replaceAll('-', '') : date);
@@ -73,7 +79,7 @@ async function voteGroups(vote: VoteKey, date: string, signal: AbortSignal) {
     ${memberPattern(vote.chamber)}
     ${voteSet([vote])}
     ?member ocd:aderisce ?adhesion .
-    ${adhesion} ${interval('start', 'end', value)} ${name}`,
+    ${adhesion} ${camera ? `${name} ${cameraInterval(value)}` : `${interval('start', 'end', value)} ${name}`}`,
     signal,
   );
   if (rows.length >= 10_000) throw invalidVoteData(vote.chamber);

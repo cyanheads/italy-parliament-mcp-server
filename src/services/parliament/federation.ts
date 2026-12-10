@@ -6,6 +6,7 @@ import type { Notice } from './pagination.js';
 import {
   type Chamber,
   chamberSchema,
+  isGatewayRefusal,
   partialFailureReason,
   upstreamPartialReason,
 } from './sparql-client.js';
@@ -25,7 +26,9 @@ function partialNotice(chamber: Chamber, error: unknown, signal: AbortSignal): N
     code: 'partial_source_coverage',
     chamber,
     reason,
-    message: `${error.message} Continue with the available source or restart without a cursor to retry both chambers.`,
+    message: isGatewayRefusal(error)
+      ? `${error.message} Continue with the available source; the gateway refuses this query each time, so a restart returns the same refusal.`
+      : `${error.message} Continue with the available source or restart without a cursor to retry both chambers.`,
   };
 }
 

@@ -455,4 +455,45 @@ describe('itparl_query_sparql', () => {
       expect(fetchFixture).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    [
+      'a gateway block page',
+      200,
+      "<html><head><title>Request Rejected</title></head>\n<body>The requested URL was rejected. Please consult with your administrator.<br/><br/>\nYour support ID is fixture source text<br/><br/><a href='javascript:history.back();'>[Go Back]</a></body></html>",
+      'The camera endpoint’s gateway refused the query with a Request Rejected page.',
+    ],
+    [
+      'a Virtuoso SP031 error',
+      400,
+      'Virtuoso 37000 Error SP031: SPARQL compiler: fixture source text',
+      'Virtuoso SP031 query compilation error.',
+    ],
+  ])(
+    'reports %s from Camera as a refused query after one request',
+    async (_label, status, body, cause) => {
+      fetchFixture.mockResolvedValueOnce(
+        new Response(body, { status, headers: { 'content-type': 'text/plain' } }),
+      );
+      const result = await runToolContract(querySparqlTool, { chamber: 'camera', query });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message: `The camera SPARQL endpoint refused the query. ${cause}`,
+            data: {
+              reason: 'upstream_rejected_query',
+              chamber: 'camera',
+              recovery: { hint: expect.stringContaining('query_constraints') },
+            },
+          },
+        },
+      });
+      expect(result.structuredContent).not.toHaveProperty('error.data.retryable');
+      expect(textSurface(result)).toContain(cause);
+      expect(textSurface(result)).not.toContain('fixture source text');
+      expect(fetchFixture).toHaveBeenCalledTimes(1);
+    },
+  );
 });

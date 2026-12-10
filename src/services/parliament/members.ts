@@ -3,6 +3,7 @@
 import { Buffer } from 'node:buffer';
 import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
+import { cameraWhere, chamberWhere, ifBound, keysetAfter } from './camera-sparql.js';
 import { partialCoverageSchema, readChambers } from './federation.js';
 import {
   type Legislature,
@@ -13,7 +14,6 @@ import {
 import {
   cameraCounterparts,
   cameraDeputy,
-  cameraGraph,
   memberBatches,
   memberRows,
   memberValues,
@@ -160,14 +160,11 @@ function supports(chamber: Chamber, term: Legislature | undefined) {
   return chamber === 'camera' ? term.startsWith('k') : term === 'consulta_nazionale';
 }
 
-function graph(chamber: Chamber) {
-  return chamber === 'camera' ? `FROM <${cameraGraph}>` : '';
-}
-
 async function findGroup(chamber: Chamber, key: string, signal: AbortSignal) {
+  const body = `?org a ocd:gruppoParlamentare . FILTER(STRENDS(STR(?org), ${rdfLiteral(`/${key}`)}))`;
   const rows = await memberRows(
     chamber,
-    `SELECT DISTINCT ?org ${graph(chamber)} WHERE { ?org a ocd:gruppoParlamentare . FILTER(STRENDS(STR(?org), ${rdfLiteral(`/${key}`)})) } LIMIT 2`,
+    `SELECT DISTINCT ?org ${chamberWhere(chamber, body)} LIMIT 2`,
     signal,
     searchTtlMs,
   );
@@ -178,27 +175,38 @@ async function findGroup(chamber: Chamber, key: string, signal: AbortSignal) {
   return org.value;
 }
 
-function cameraActiveInterval(entity: string, today: string, prefix: string): string {
+/** Optional dates of an active interval, and the BIND and FILTER clauses that follow every triple. */
+function cameraActiveInterval(entity: string, today: string, prefix: string) {
   const day = rdfLiteral(today.replaceAll('-', ''));
-  return `OPTIONAL { ${entity} ocd:startDate ?${prefix}Start }
-    OPTIONAL { ${entity} ocd:endDate ?${prefix}End }
-    FILTER(BOUND(?${prefix}Start) && STR(?${prefix}Start) <= ${day}
-      && (!BOUND(?${prefix}End) || STR(?${prefix}End) = "" || STR(?${prefix}End) >= ${day}))`;
+  const [start, end] = [`?${prefix}Start`, `?${prefix}End`];
+  return {
+    pattern: `OPTIONAL { ${entity} ocd:startDate ${start} } OPTIONAL { ${entity} ocd:endDate ${end} }`,
+    filter: `BIND(STR(${start}) AS ${start}Day) BIND(${ifBound(end)} AS ${end}Day)
+    FILTER(BOUND(${start}Day) && ${start}Day <= ${day} && (${end}Day = "" || ${end}Day >= ${day}))`,
+  };
 }
 
+/**
+ * The gateway refuses CONCAT and comparison chains over STR(…) results, so names and dates are
+ * bound first. A search word holds no whitespace, so it cannot span the given name and surname.
+ */
 function cameraMembershipPredicate({ query, term, group, active, today }: Predicate): string {
-  const terms = query.map(
-    (word) =>
-      `FILTER(CONTAINS(CONCAT(LCASE(STR(?given)), " ", LCASE(STR(?surname))), ${rdfLiteral(word)}))`,
-  );
+  const intervals = [
+    ...(active ? [cameraActiveInterval('?mandate', today, 'mandateActive')] : []),
+    ...(group && active ? [cameraActiveInterval('?adhesion', today, 'groupActive')] : []),
+  ];
+  const names = query.length
+    ? `BIND(LCASE(STR(?given)) AS ?givenName) BIND(LCASE(STR(?surname)) AS ?surnameName)
+    ${query.map((word) => `FILTER(CONTAINS(?givenName, ${rdfLiteral(word)}) || CONTAINS(?surnameName, ${rdfLiteral(word)}))`).join('\n')}`
+    : '';
   const groupFilter = group
     ? `?deputy ocd:aderisce ?adhesion . ?adhesion ocd:rif_gruppoParlamentare <${group}> .`
     : '';
   return `${memberNamePattern('camera')} ${cameraDeputy}
     ${term === undefined ? '' : `FILTER(?term = ${termSelector('camera', term)})`}
-    ${active ? cameraActiveInterval('?mandate', today, 'mandateActive') : ''}
-    ${groupFilter} ${group && active ? cameraActiveInterval('?adhesion', today, 'groupActive') : ''}
-    ${terms.join('\n')}`;
+    ${groupFilter} ${intervals.map(({ pattern }) => pattern).join(' ')}
+    ${intervals.map(({ filter }) => filter).join('\n')}
+    ${names}`;
 }
 
 const worstSenateMemberSort: Sort = [
@@ -332,17 +340,16 @@ async function candidates(
   }
   const order = ['?last', '?first', '?uri'];
   const continuation = after
-    ? order.reduceRight((remaining, key, index) => {
-        const entry = after[index];
-        if (entry === undefined) return remaining;
-        const value = rdfLiteral(index === 2 ? parseMemberId(entry).uri : entry);
-        return `${key} > ${value}${remaining ? ` || (${key} = ${value} && (${remaining}))` : ''}`;
-      }, '')
+    ? keysetAfter([
+        ['?last', after[0]],
+        ['?first', after[1]],
+        ['?uri', parseMemberId(after[2]).uri],
+      ])
     : '';
   const inner = `SELECT DISTINCT ?person (MIN(LCASE(STR(?surname))) AS ?last) (MIN(LCASE(STR(?given))) AS ?first) (STR(?person) AS ?uri) WHERE { ${cameraMembershipPredicate(predicate)} } GROUP BY ?person`;
   const rows = await memberRows(
     chamber,
-    `SELECT DISTINCT ?person ${order.join(' ')} ${graph(chamber)} WHERE { { ${inner} }${continuation ? ` FILTER(${continuation})` : ''} } ORDER BY ${order.join(' ')} LIMIT ${batchSize}`,
+    `SELECT DISTINCT ?person ${order.join(' ')} ${cameraWhere(`{ ${inner} }${continuation ? ` FILTER(${continuation})` : ''}`)} ORDER BY ${order.join(' ')} LIMIT ${batchSize}`,
     signal,
     searchTtlMs,
   );
@@ -360,8 +367,7 @@ async function cameraMatches(ids: readonly MemberId[], predicate: Predicate, sig
   if (!ids.length) return new Set<string>();
   const rows = await memberRows(
     'camera',
-    `SELECT DISTINCT ?person FROM <${cameraGraph}> WHERE {
-    VALUES ?person { ${memberValues(ids)} } ${cameraMembershipPredicate(predicate)} }`,
+    `SELECT DISTINCT ?person ${cameraWhere(`VALUES ?person { ${memberValues(ids)} } ${cameraMembershipPredicate(predicate)}`)}`,
     signal,
     searchTtlMs,
   );

@@ -1,6 +1,7 @@
 /** @fileoverview Source contracts, date ordering, and safe query terms for bill adapters. */
 import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { SearchBillsInput } from './bill-schema.js';
+import { cameraWhere, ifBound, keysetAfter } from './camera-sparql.js';
 import { isoDate } from './identifiers.js';
 import {
   type Chamber,
@@ -16,10 +17,7 @@ export const osr = 'http://dati.senato.it/osr/';
 export const cameraActPrefix = `${ocd}attocamera.rdf/ac`;
 export const senateDdlPrefix = 'http://dati.senato.it/ddl/';
 export const senateIterPrefix = 'http://dati.senato.it/iterDdl/';
-const billExtraPrefixes = [
-  prefixDeclaration('ddl', senateDdlPrefix),
-  prefixDeclaration('iter', senateIterPrefix),
-];
+const billExtraPrefixes = [prefixDeclaration('iter', senateIterPrefix)];
 export const billPrefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<${osr}> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX dcterms:<http://purl.org/dc/terms/> PREFIX owl:<http://www.w3.org/2002/07/owl#> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>`;
 export const billDetailCache = { ttlMs: 6 * 60 * 60 * 1000 };
 
@@ -88,63 +86,163 @@ export function lowerBillBatch(values: readonly string[], variable: string): str
   return `FILTER(LCASE(STR(?${variable})) IN (${values.map((value) => rdfLiteral(value.toLowerCase())).join(',')}))`;
 }
 
-/** Compact prefixed-name filter for Senate ddl URIs. */
-export function senateDdlBatch(uris: readonly string[], variable = 'root'): string {
-  const terms = uris.map((uri) => {
+/**
+ * String-literal root filter for Senate ddl URIs. The Senate gateway refuses an IRI root filter
+ * (`ddl:N` or `<…>`) beside the CONCAT ?sort projection of a collection query.
+ */
+export function senateDdlBatch(uris: readonly string[]): string {
+  for (const uri of uris) {
     const id = uri.slice(senateDdlPrefix.length);
     if (!uri.startsWith(senateDdlPrefix) || !/^\d+$/u.test(id)) invalidBillData('senato');
-    return `ddl:${id}`;
-  });
-  return `FILTER(?${variable} IN (${terms.join(',')}))`;
+  }
+  return `FILTER(STR(?root) IN (${uris.map((uri) => rdfLiteral(uri)).join(',')}))`;
 }
 
-/** Build one page query for a bill collection, using subquery ?sort continuation on Senate. */
-export function buildBillCollectionQuery(
-  chamber: Chamber,
+const collectionPageRows = 500;
+/** Rows Virtuoso sorts for one query; a page past this window fails upstream. */
+const senateSortWindowRows = 10_000;
+/** OFFSET of the deepest Senate collection page inside the sorted window. */
+export const senateCollectionLastOffset = senateSortWindowRows - collectionPageRows;
+
+/**
+ * Build one Senate collection page: the page-1 query at a row OFFSET. Ordering by ?sort and then
+ * by every projected field makes the order total, so rows sharing a ?sort value neither repeat
+ * nor drop out at a page boundary.
+ */
+export function senateCollectionQuery(columns: string, pattern: string, offset = 0): string {
+  const fields = `?root ${columns}`;
+  const components = fields.split(' ').map((variable) => `COALESCE(STR(${variable}),"")`);
+  const body = `SELECT DISTINCT ${fields} (CONCAT(${components.join(',"|",')}) AS ?sort) WHERE{${pattern}} ORDER BY ?sort ${fields} LIMIT ${collectionPageRows}${offset ? ` OFFSET ${offset}` : ''}`;
+  return `${prefixesFor(body)} ${body}`;
+}
+
+/**
+ * Build one Camera collection page, continuing after a key tuple, where `previous` is the last
+ * row's keys joined with spaces.
+ */
+function buildBillCollectionQuery(columns: string, pattern: string, previous?: string): string {
+  const fields = `?root ${columns}`;
+  // The gateway refuses CONCAT. Each field gets its own ENCODE_FOR_URI key, which never holds `/`.
+  const variables = fields.split(' ');
+  const keys = variables.map((_, index) => `?k${index}`);
+  const binds = variables
+    .map(
+      (variable, index) =>
+        `BIND(${ifBound(variable, `ENCODE_FOR_URI(STR(${variable}))`)} AS ?k${index})`,
+    )
+    .join(' ');
+  const after =
+    previous === undefined
+      ? ''
+      : `FILTER(${keysetAfter(previous.split(' ').map((value, index) => [`?k${index}`, value] as const))})`;
+  return `${billPrefixes} SELECT DISTINCT ${fields} ${keys.join(' ')} ${cameraWhere(`${pattern} ${binds} ${after}`)} ORDER BY ${keys.join(' ')} LIMIT 500`;
+}
+
+/** SPARQL ENCODE_FOR_URI: percent-encode everything outside the RFC 3986 unreserved set. */
+function encodeForUri(value: string): string {
+  return encodeURIComponent(value.toWellFormed()).replace(
+    /[!'()*]/gu,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/**
+ * Read every Camera collection page by key tuple, then restore the published row order: ascending
+ * by the encoded field values joined with `/`, the order of the former single CONCAT sort key.
+ */
+async function readCameraCollection(
   columns: string,
   pattern: string,
-  previous?: string,
-): string {
-  const fields = `?root ${columns}`;
-  if (chamber === 'senato') {
-    const components = fields.split(' ').map((variable) => `COALESCE(STR(${variable}),"")`);
-    const sort = `CONCAT(${components.join(',"|",')})`;
-    const inner = `SELECT DISTINCT ${fields} (${sort} AS ?sort) WHERE{${pattern}}`;
-    const body =
-      previous === undefined
-        ? `${inner} ORDER BY ?sort LIMIT 500`
-        : `SELECT ${fields} ?sort WHERE{{${inner}}FILTER(?sort>${rdfLiteral(previous)})} ORDER BY ?sort LIMIT 500`;
-    return `${prefixesFor(body)} ${body}`;
+  signal: AbortSignal,
+): Promise<Map<string, BillBindings[]>> {
+  const fields = `?root ${columns}`.split(' ').map((variable) => variable.slice(1));
+  const collected: BillBindings[] = [];
+  let previous: string | undefined;
+  for (;;) {
+    const { rows } = await select(
+      'camera',
+      buildBillCollectionQuery(columns, pattern, previous),
+      signal,
+      billDetailCache,
+    );
+    collected.push(...rows);
+    if (rows.length < 500) break;
+    const last = rows.at(-1);
+    const keys = fields.map((_, index) => last?.[`k${index}`]?.value);
+    if (keys.some((key) => key === undefined)) invalidBillData('camera');
+    // Encoded keys never contain a space, so the joined string orders like the key tuple.
+    const next = keys.join(' ');
+    if (previous !== undefined && next <= previous) invalidBillData('camera');
+    previous = next;
   }
-  const components = fields
-    .split(' ')
-    .map((variable) => `COALESCE(ENCODE_FOR_URI(STR(${variable})), "")`);
-  const sort = `CONCAT(${components.join(', "/", ')})`;
-  const after = previous === undefined ? '' : `FILTER(${sort} > ${rdfLiteral(previous)})`;
-  return `${billPrefixes} SELECT DISTINCT ${fields} (${sort} AS ?sort) FROM <${ocd}> WHERE { ${pattern} ${after} } ORDER BY ?sort LIMIT 500`;
+  const published = (row: BillBindings) =>
+    fields.map((field) => encodeForUri(row[field]?.value ?? '')).join('/');
+  const ordered = collected
+    .map((row) => ({ row, key: published(row) }))
+    .sort((a, b) => (a.key < b.key ? -1 : Number(a.key > b.key)))
+    .map(({ row }) => row);
+  return Map.groupBy(ordered, (row) => row.root?.value || invalidBillData('camera'));
 }
 
-/** Read nested collections using published field tuples as opaque continuation keys. */
-export async function readBillCollection(
+function senateCollectionTooLarge(): never {
+  throw serviceUnavailable(
+    `The senato endpoint published more than ${senateSortWindowRows.toLocaleString('en-US')} rows for one bill collection.`,
+    {
+      chamber: 'senato',
+      reason: 'upstream_response_too_large',
+      recovery: {
+        hint: 'Query the phase record with itparl_query_sparql, paging with a continuation filter.',
+      },
+    },
+  );
+}
+
+/**
+ * Read a Senate collection by OFFSET pages of one ordered query. A continuation page must start
+ * at or after the previous page's last ?sort without repeating an earlier row (rows may share a
+ * ?sort value); a collection that fills the last page of the sorted window cannot be read whole.
+ * A continuation page is cached under the row the page before it ended on, so a refetched page
+ * that now ends elsewhere is never joined to a page that continued an older one.
+ */
+async function readSenateCollection(columns: string, pattern: string, signal: AbortSignal) {
+  const fields = ['root', ...columns.split(' ').map((variable) => variable.slice(1))];
+  const rowKey = (row: BillBindings) => JSON.stringify(fields.map((field) => row[field]));
+  const collected: BillBindings[] = [];
+  const earlier = new Set<string>();
+  let boundary: string | undefined;
+  let cacheScope = '';
+  for (let offset = 0; ; offset += collectionPageRows) {
+    if (offset > senateCollectionLastOffset) senateCollectionTooLarge();
+    const { rows } = await select(
+      'senato',
+      senateCollectionQuery(columns, pattern, offset),
+      signal,
+      { ...billDetailCache, cacheScope },
+    );
+    if (boundary !== undefined && rows.length) {
+      const first = rows[0]?.sort?.value;
+      if (first === undefined || first < boundary || rows.some((row) => earlier.has(rowKey(row))))
+        invalidBillData('senato');
+    }
+    collected.push(...rows);
+    if (rows.length < collectionPageRows)
+      return Map.groupBy(collected, (row) => row.root?.value || invalidBillData('senato'));
+    const last = rows.at(-1);
+    boundary = last?.sort?.value;
+    if (!last || boundary === undefined) invalidBillData('senato');
+    cacheScope = rowKey(last);
+    for (const row of rows) earlier.add(rowKey(row));
+  }
+}
+
+/** Read nested collections: Senate by OFFSET pages, Camera by key-tuple continuation. */
+export function readBillCollection(
   chamber: Chamber,
   columns: string,
   pattern: string,
   signal: AbortSignal,
 ): Promise<Map<string, BillBindings[]>> {
-  const collected: BillBindings[] = [];
-  let previous: string | undefined;
-  for (;;) {
-    const { rows } = await select(
-      chamber,
-      buildBillCollectionQuery(chamber, columns, pattern, previous),
-      signal,
-      billDetailCache,
-    );
-    collected.push(...rows);
-    if (rows.length < 500)
-      return Map.groupBy(collected, (row) => row.root?.value || invalidBillData(chamber));
-    const last = rows.at(-1)?.sort?.value;
-    if (!last || (previous !== undefined && last <= previous)) invalidBillData(chamber);
-    previous = last;
-  }
+  return chamber === 'senato'
+    ? readSenateCollection(columns, pattern, signal)
+    : readCameraCollection(columns, pattern, signal);
 }

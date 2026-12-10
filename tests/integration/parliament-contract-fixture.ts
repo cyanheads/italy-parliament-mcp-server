@@ -1,11 +1,37 @@
 /** @fileoverview HTTP fixtures and text parity checks for curated Parliament tools. */
 import type { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { expect, vi } from 'vitest';
+import { afterEach, expect, vi } from 'vitest';
 import { z } from 'zod';
+import { cameraBlockPage, cameraGatewayRefusals } from './camera-gateway-guard.js';
 
 vi.mock('@/services/parliament/upstream-fetch.js', () => ({
   fetchUpstream: (url: URL, init: RequestInit) => fetch(url, init),
 }));
+
+/** Camera queries the gateway would refuse, sent during the running test. */
+const gatewayRefusals: { forms: string[]; query: string }[] = [];
+
+/** The gateway's reply to a Camera query it refuses, recorded so the test fails; else undefined. */
+function cameraGateway(query: string) {
+  const forms = cameraGatewayRefusals(query);
+  if (!forms.length) return;
+  gatewayRefusals.push({ forms, query });
+  return cameraBlockPage();
+}
+
+/** Remove and return the refusals recorded so far, for a test that sends one on purpose. */
+export function takeGatewayRefusals() {
+  return gatewayRefusals.splice(0);
+}
+
+// A refusal fails the test even when the code under test absorbs the block page as a degraded result.
+afterEach(() => {
+  const refused = takeGatewayRefusals();
+  if (refused.length)
+    throw new Error(
+      `The Camera gateway refuses ${refused.length} curated ${refused.length === 1 ? 'query' : 'queries'}:\n${refused.map(({ forms, query }) => `- ${forms.join(', ')}: ${query}`).join('\n')}`,
+    );
+});
 
 export const camera = 'http://dati.camera.it/ocd/';
 export const senate = 'http://dati.senato.it/';
@@ -16,7 +42,10 @@ export const literal = (value: string) => ({ type: 'literal', value });
 type Binding = Record<string, ReturnType<typeof uri>>;
 type Fixture = (query: string, chamber: 'camera' | 'senato') => Binding[] | Response;
 
-/** Stub only the fixed endpoint, retaining the request queries for predicate assertions. */
+/**
+ * Stub only the fixed endpoint, retaining the request queries for predicate assertions. A Camera
+ * query the gateway refuses gets its block page and fails the test.
+ */
 export function installSparqlFixture(fixture: Fixture) {
   const requests: { query: string; chamber: 'camera' | 'senato' }[] = [];
   vi.stubGlobal('fetch', (input: URL, init: RequestInit) => {
@@ -32,6 +61,8 @@ export function installSparqlFixture(fixture: Fixture) {
     ).get('query');
     if (query === null) throw new Error('SPARQL request omitted the query');
     requests.push({ query, chamber });
+    const refused = chamber === 'camera' && cameraGateway(query);
+    if (refused) return Promise.resolve(refused);
     const reply = fixture(query, chamber);
     if (reply instanceof Response) return Promise.resolve(reply);
     const vars = [...new Set(reply.flatMap((row) => Object.keys(row)))];
@@ -40,7 +71,10 @@ export function installSparqlFixture(fixture: Fixture) {
   return requests;
 }
 
-/** Stall selected queries and expose their active transport deadlines to the test. */
+/**
+ * Stall selected queries and expose their active transport deadlines to the test. A Camera query
+ * the gateway refuses gets its block page and fails the test.
+ */
 export async function withStalledSparql(
   shouldStall: (query: string) => boolean,
   count: number,
@@ -62,6 +96,8 @@ export async function withStalledSparql(
     const query = (init.body instanceof URLSearchParams ? init.body : url.searchParams).get(
       'query',
     );
+    const refused = query && new URL(url).hostname === 'dati.camera.it' && cameraGateway(query);
+    if (refused) return Promise.resolve(refused);
     if (!query || !shouldStall(query))
       return Promise.resolve(Response.json({ head: { vars: [] }, results: { bindings: [] } }));
     const signal = init.signal;

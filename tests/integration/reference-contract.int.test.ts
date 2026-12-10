@@ -2,6 +2,7 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { listReferenceTool } from '@/mcp-server/tools/definitions/list-reference.tool.js';
+import { referenceRows } from '@/services/parliament/reference-schema.js';
 import {
   camera,
   expectParity,
@@ -62,6 +63,54 @@ it.each([
   expect(items).toHaveLength(limit_applied);
   expect(requests).toHaveLength(0);
 });
+
+it.each([
+  [
+    'camera',
+    [
+      'Request Rejected',
+      'upstream_rejected_query',
+      'FROM beside a ; or a # IRI',
+      'COALESCE, CONCAT, GROUP_CONCAT, COUNT, SUBSTR',
+      'an IF whose condition opens with a function call',
+      '&&/|| chains that compare STR or REGEX results',
+      'GRAPH',
+      'IF(!BOUND(?v), default, expression)',
+      'BIND a function result before comparing it',
+      'IN (…)',
+      'SUM(1) over a SELECT DISTINCT subquery',
+    ],
+  ],
+  [
+    'senato',
+    [
+      'HTTP 403',
+      'a "|" inside a FILTER string',
+      '?root IN (<…>) beside a CONCAT projection',
+      'FILTER(STR(?root) IN ("…")) passes',
+      'upstream_unavailable',
+      'Virtuoso SP030',
+      'a sorted OFFSET past 10,000 rows returns HTTP 500 HTML',
+    ],
+  ],
+] as const)(
+  'names the %s gateway refusals and workarounds in query_constraints',
+  async (chamber, terms) => {
+    installSparqlFixture(() => []);
+    const result = await runToolContract(listReferenceTool, { topic: 'query_constraints' });
+    const text = resultText(result);
+    const rows = referenceRows.query_constraints
+      .array()
+      .parse(expectParity(result).items)
+      .filter((row) => row.chamber === chamber && row.constraint === 'gateway');
+    expect(rows).toHaveLength(1);
+    for (const term of terms) {
+      expect(rows[0]?.detail).toContain(term);
+      // The text surface carries the rows as JSON.
+      expect(text).toContain(JSON.stringify(term).slice(1, -1));
+    }
+  },
+);
 
 it.each([
   ['groups', 'a ocd:gruppoParlamentare', 'gruppoParlamentare.rdf/gr01', 'Gruppo misto'],

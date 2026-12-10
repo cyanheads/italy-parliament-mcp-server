@@ -2,6 +2,7 @@
 
 import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
+import { cameraWhere, chamberWhere } from './camera-sparql.js';
 import { cameraText } from './camera-text.js';
 import { partialCoverageSchema, readChambers } from './federation.js';
 import {
@@ -37,8 +38,6 @@ const senatePrefixes =
   'PREFIX osr:<http://dati.senato.it/osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>';
 const prefixes =
   'PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX osr:<http://dati.senato.it/osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX dcterms:<http://purl.org/dc/terms/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>';
-const dataset = (chamber: Chamber) =>
-  chamber === 'camera' ? 'FROM <http://dati.camera.it/ocd/>' : '';
 const afterKey = z.strictObject({ date: z.string(), id: z.string() });
 const pageState = z.strictObject({
   active: z.array(chamberSchema).min(1).max(2),
@@ -78,10 +77,14 @@ function eligible(chamber: Chamber, term?: Legislature) {
   return term === undefined || (typeof term === 'number' && term >= firstQuestionTerm[chamber]);
 }
 
+/** Signatory triples, and for Camera the BIND and FILTER clauses that follow every triple. */
 function signatoryFilter(chamber: Chamber, id: MemberId) {
   if (chamber === 'senato')
-    return `?act osr:iniziativa ?signature . ?signature osr:senatore <${id.uri}> .`;
-  return `?act (ocd:primo_firmatario|ocd:altro_firmatario) ?deputy . FILTER(?deputy = <${id.uri}> || STRSTARTS(STR(?deputy),${rdfLiteral(cameraDeputyPrefix(id))}))`;
+    return { pattern: `?act osr:iniziativa ?signature . ?signature osr:senatore <${id.uri}> .` };
+  return {
+    pattern: '?act (ocd:primo_firmatario|ocd:altro_firmatario) ?deputy .',
+    filter: `BIND(STR(?deputy) AS ?deputyKey) FILTER(?deputy = <${id.uri}> || STRSTARTS(?deputyKey,${rdfLiteral(cameraDeputyPrefix(id))}))`,
+  };
 }
 
 const actPattern = {
@@ -118,7 +121,8 @@ function criteria(
     clauses.push(
       `FILTER(STR(?day)<=${rdfLiteral(cam ? input.date_to.replaceAll('-', '') : input.date_to)})`,
     );
-  if (member) clauses.push(signatoryFilter(chamber, member));
+  const signatory = member && signatoryFilter(chamber, member);
+  if (signatory) clauses.push(signatory.pattern);
   if (input.concluded !== undefined)
     clauses.push(
       `?act ocd:concluso ?done . FILTER(STR(?done)=${rdfLiteral(input.concluded ? '1' : '0')})`,
@@ -134,6 +138,7 @@ function criteria(
         `?office rdfs:label ?officeName . FILTER(CONTAINS(LCASE(STR(?officeName)),LCASE(${rdfLiteral(input.addressee)})))`,
       );
   }
+  if (signatory?.filter) clauses.push(signatory.filter);
   return clauses.join(' ');
 }
 function iri(chamber: Chamber, value: string) {
@@ -144,12 +149,18 @@ function iri(chamber: Chamber, value: string) {
     throw malformed(chamber);
   return `<${value}>`;
 }
-function afterFilter(after?: After) {
+function afterFilter(chamber: Chamber, after?: After) {
   if (!after) return '';
-  const tail = `STR(?act)<${rdfLiteral(after.id)}`;
+  // The Camera gateway refuses comparison chains over STR(…) results, so the keys are bound first.
+  const camera = chamber === 'camera';
+  const [day, act] = camera ? ['?dayKey', '?actKey'] : ['STR(?day)', 'STR(?act)'];
+  const keys = camera
+    ? `BIND(STR(?act) AS ?actKey) ${after.date ? 'BIND(STR(?day) AS ?dayKey) ' : ''}`
+    : '';
+  const tail = `${act}<${rdfLiteral(after.id)}`;
   return after.date
-    ? `FILTER(!BOUND(?day) || STR(?day)<${rdfLiteral(after.date)} || (STR(?day)=${rdfLiteral(after.date)} && ${tail}))`
-    : `FILTER(!BOUND(?day) && ${tail})`;
+    ? `${keys}FILTER(!BOUND(?day) || ${day}<${rdfLiteral(after.date)} || (${day}=${rdfLiteral(after.date)} && ${tail}))`
+    : `${keys}FILTER(!BOUND(?day) && ${tail})`;
 }
 function rootAct(chamber: Chamber, row: Row) {
   const id = row.act?.value,
@@ -186,7 +197,7 @@ async function getPage(
   const queryPrefixes = chamber === 'senato' ? senateRootPrefixes : prefixes;
   const result = await select(
     chamber,
-    `${queryPrefixes} SELECT DISTINCT ?act ?number ?kind ?term ?day ${dataset(chamber)} WHERE { ${pattern} ${afterFilter(after)} } ORDER BY DESC(?day) DESC(STR(?act)) LIMIT ${limit}`,
+    `${queryPrefixes} SELECT DISTINCT ?act ?number ?kind ?term ?day ${chamberWhere(chamber, `${pattern} ${afterFilter(chamber, after)}`)} ORDER BY DESC(?day) DESC(STR(?act)) LIMIT ${limit}`,
     signal,
   );
   return result.rows.map((row) => rootAct(chamber, row));
@@ -207,7 +218,7 @@ async function typeCoverage(
         const queryPrefixes = chamber === 'senato' ? senateRootPrefixes : prefixes;
         const { rows } = await select(
           chamber,
-          `${queryPrefixes} SELECT ?act ${dataset(chamber)} WHERE { ${actPattern[chamber]} . ${legislatureFilter(chamber, legislature)} FILTER(isLiteral(?kind)) ${typeFilter(type)} } LIMIT 1`,
+          `${queryPrefixes} SELECT ?act ${chamberWhere(chamber, `${actPattern[chamber]} . ${legislatureFilter(chamber, legislature)} FILTER(isLiteral(?kind)) ${typeFilter(type)}`)} LIMIT 1`,
           signal,
           { timeoutMs: vocabularyTimeoutMs },
         );
@@ -248,12 +259,11 @@ function hydrateQueries(
   if (chamber === 'senato') return senateHydrateQueries(batch);
   const ids = batch.map(({ position }) => iri(chamber, position.id));
   const matches = `VALUES ?act { ${ids.join(' ')} }`;
-  const from = dataset(chamber);
   // Query the few record properties needed by the tool separately from signatories and offices.
   return {
-    recordQuery: `${prefixes} SELECT DISTINCT ?act ?title ?done ?relation ?reference ?creator ${from} WHERE { ${matches} { { ?act dc:title ?title } UNION { ?act ocd:concluso ?done } UNION { ?act dc:relation ?relation } UNION { ?act dcterms:isReferencedBy ?reference } UNION { ?act dc:creator ?creator } } }`,
-    signerQuery: `${prefixes} SELECT DISTINCT ?act ?p ?person ?first ?last ${from} WHERE { ${matches} VALUES ?p { ocd:primo_firmatario ocd:altro_firmatario } ?act ?p ?person . OPTIONAL { ?person foaf:firstName ?first; foaf:surname ?last } }`,
-    officeQuery: `${prefixes} SELECT DISTINCT ?act ?office ?name ${from} WHERE { ${matches} ?act ocd:destinatario ?office . OPTIONAL { ?office rdfs:label ?name } }`,
+    recordQuery: `${prefixes} SELECT DISTINCT ?act ?title ?done ?relation ?reference ?creator ${cameraWhere(`${matches} { { ?act dc:title ?title } UNION { ?act ocd:concluso ?done } UNION { ?act dc:relation ?relation } UNION { ?act dcterms:isReferencedBy ?reference } UNION { ?act dc:creator ?creator } }`)}`,
+    signerQuery: `${prefixes} SELECT DISTINCT ?act ?p ?person ?first ?last ${cameraWhere(`${matches} VALUES ?p { ocd:primo_firmatario ocd:altro_firmatario } ?act ?p ?person . OPTIONAL { ?person foaf:firstName ?first; foaf:surname ?last }`)}`,
+    officeQuery: `${prefixes} SELECT DISTINCT ?act ?office ?name ${cameraWhere(`${matches} ?act ocd:destinatario ?office . OPTIONAL { ?office rdfs:label ?name }`)}`,
   };
 }
 
@@ -364,10 +374,13 @@ export async function countSignedQuestions(ids: MemberIds, term: Legislature, si
         const queryPrefixes = chamber === 'senato' ? senateRootPrefixes : prefixes;
         const { rows } = await select(
           chamber,
-          `${queryPrefixes} SELECT (COUNT(DISTINCT ?act) AS ?count) ${dataset(chamber)} WHERE { ${criteria(chamber, { legislature: term }, member)} }`,
+          chamber === 'camera'
+            ? // The gateway refuses COUNT. One distinct act per row; no match returns no group.
+              `${queryPrefixes} SELECT ?term (SUM(1) AS ?count) ${cameraWhere(`{ SELECT DISTINCT ?act ?term WHERE { ${criteria(chamber, { legislature: term }, member)} } }`)} GROUP BY ?term`
+            : `${queryPrefixes} SELECT (COUNT(DISTINCT ?act) AS ?count) ${chamberWhere(chamber, criteria(chamber, { legislature: term }, member))}`,
           signal,
         );
-        const count = Number(rows[0]?.count?.value);
+        const count = chamber === 'camera' && rows.length === 0 ? 0 : Number(rows[0]?.count?.value);
         if (!Number.isSafeInteger(count) || count < 0) throw malformed(chamber);
         return count;
       }),

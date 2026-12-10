@@ -3,6 +3,7 @@
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
 import type { BillIdentity } from './bill-index.js';
+import { cameraWhere, chamberWhere, keysetAfter } from './camera-sparql.js';
 import type { DebateInput } from './debate-schema.js';
 import {
   cameraBillUriVariants,
@@ -26,7 +27,6 @@ import { rdfLiteral, searchTerms } from './sparql-literal.js';
 
 const ocd = 'http://dati.camera.it/ocd/';
 const osr = 'http://dati.senato.it/';
-const graph = `FROM <${ocd}>`;
 const senateRootPrefixes = `PREFIX osr:<${osr}osr/>`;
 const senatePrefixes = `PREFIX osr:<${osr}osr/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#>`;
 const prefixes = `PREFIX ocd:<${ocd}> PREFIX osr:<${osr}osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/>`;
@@ -131,9 +131,10 @@ function cameraDatePattern(input: DebateInput, after: DebateAfter | undefined, l
   if (input.date_from) clauses.push(`FILTER(${cameraDateNumber} >= ${date(input.date_from)})`);
   if (input.date_to) clauses.push(`FILTER(${cameraDateNumber} <= ${date(input.date_to)})`);
   if (after) {
+    // The gateway refuses comparison chains over cast and STR(…) results, so both are bound first.
     const day = date(after.date);
     clauses.push(
-      `FILTER(${bounded ? '' : '!BOUND(?day) || '}${cameraDateNumber} < ${day} || (${cameraDateNumber} = ${day} && STR(?root) < ${last}))`,
+      `BIND(${cameraDateNumber} AS ?dayNumber) BIND(STR(?root) AS ?rootKey) FILTER(${bounded ? '' : '!BOUND(?day) || '}?dayNumber < ${day} || (?dayNumber = ${day} && ?rootKey < ${last}))`,
     );
   }
   return clauses.join(' ');
@@ -168,7 +169,8 @@ function buildDebateRootsQuery(
     }
   }
   const queryPrefixes = camera ? prefixes : senateRootPrefixes;
-  return `${queryPrefixes} SELECT DISTINCT ?root ?term ?sitting ?day ${camera ? graph : ''} WHERE { ${clauses.filter(Boolean).join(' ')} } ORDER BY DESC(${day}) DESC(STR(?root)) LIMIT ${limit}`;
+  const body = clauses.filter(Boolean).join(' ');
+  return `${queryPrefixes} SELECT DISTINCT ?root ?term ?sitting ?day ${chamberWhere(chamber, body)} ORDER BY DESC(${day}) DESC(STR(?root)) LIMIT ${limit}`;
 }
 
 function parseDebateRoots(chamber: Chamber, rows: DebateBinding[]): DebateRoot[] {
@@ -243,17 +245,17 @@ export function debateDetails(chamber: Chamber, roots: DebateRoot[], signal: Abo
   const ids = roots.map(({ id }) => `<${id}>`).join(', ');
   return select(
     chamber,
-    `${prefixes} SELECT DISTINCT ?root ?kind ?value ${graph} WHERE {
+    `${prefixes} SELECT DISTINCT ?root ?kind ?value ${cameraWhere(`
     FILTER(?root IN (${ids}))
     { ?root dc:title ?value . BIND("title" AS ?kind) }
     UNION { ?debate ocd:rif_discussione ?root ; ocd:rif_attoCamera ?value . BIND("bill" AS ?kind) }
     UNION { ?root dc:relation ?value . BIND("discussion_link" AS ?kind) }
     UNION {
       ?root ocd:rif_seduta ?sitting . ?sitting ?predicate ?value .
-      FILTER(?predicate IN (dc:identifier, ocd:rif_organo) || REGEX(STR(?value), "^https?://([^/]+[.])?camera[.]it/","i"))
+      BIND(REGEX(STR(?value), "^https?://([^/]+[.])?camera[.]it/","i") AS ?cameraLink)
+      FILTER(?predicate IN (dc:identifier, ocd:rif_organo) || ?cameraLink)
       BIND(IF(?predicate = dc:identifier, "number", IF(?predicate = ocd:rif_organo, "committee", "sitting_link")) AS ?kind)
-    }
-  }`,
+    }`)}`,
     signal,
   );
 }
@@ -262,17 +264,24 @@ export function debateDetails(chamber: Chamber, roots: DebateRoot[], signal: Abo
 export async function cameraInterventions(roots: DebateRoot[], signal: AbortSignal) {
   const ids = roots.map(({ id }) => `<${id}>`).join(', ');
   const rows: DebateBinding[] = [];
-  let after = '';
+  let after: readonly [root: string, intervention: string] | undefined;
   const pageSize = 500;
   for (;;) {
+    // The gateway refuses CONCAT, so the page key is the (root, intervention) tuple.
+    const continuation = after
+      ? `FILTER(${keysetAfter([
+          ['?rootKey', after[0]],
+          ['?interventionKey', after[1]],
+        ])})`
+      : '';
     const page = await select(
       'camera',
       `${prefixes}
-      SELECT DISTINCT ?root ?intervention ?deputy ?government ?title ?url ?first ?last ?governmentName ?deputyPerson ?governmentPerson ${graph} WHERE {
-        { SELECT DISTINCT ?root ?intervention WHERE {
+      SELECT DISTINCT ?root ?intervention ?deputy ?government ?title ?url ?first ?last ?governmentName ?deputyPerson ?governmentPerson ?rootKey ?interventionKey ${cameraWhere(`
+        { SELECT DISTINCT ?root ?intervention ?rootKey ?interventionKey WHERE {
           ?root ocd:rif_intervento ?intervention . FILTER(?root IN (${ids}))
-          ${after && `FILTER(CONCAT(STR(?root), "|", STR(?intervention)) > ${rdfLiteral(after)})`}
-        } ORDER BY ASC(CONCAT(STR(?root), "|", STR(?intervention))) LIMIT ${pageSize} }
+          BIND(STR(?root) AS ?rootKey) BIND(STR(?intervention) AS ?interventionKey) ${continuation}
+        } ORDER BY ?rootKey ?interventionKey LIMIT ${pageSize} }
         OPTIONAL {
           ?intervention ocd:rif_deputato ?deputy .
           OPTIONAL { ?deputy foaf:firstName ?first ; foaf:surname ?last }
@@ -284,9 +293,8 @@ export async function cameraInterventions(roots: DebateRoot[], signal: AbortSign
           OPTIONAL { ?government ocd:rif_persona ?governmentPerson }
         }
         OPTIONAL { ?intervention dc:title ?title }
-        OPTIONAL { ?intervention dc:relation ?url }
-      }
-      ORDER BY ASC(CONCAT(STR(?root), "|", STR(?intervention)))`,
+        OPTIONAL { ?intervention dc:relation ?url }`)}
+      ORDER BY ?rootKey ?interventionKey`,
       signal,
     );
     if (page.rows.length === 0) return rows;
@@ -294,8 +302,9 @@ export async function cameraInterventions(roots: DebateRoot[], signal: AbortSign
     rows.push(...page.rows);
     const last = page.rows.at(-1);
     if (!last?.root || !last.intervention) invalidDebateData('camera');
-    const next = `${last.root.value}|${last.intervention.value}`;
-    if (next <= after) invalidDebateData('camera');
+    const next = [last.root.value, last.intervention.value] as const;
+    if (after && (next[0] < after[0] || (next[0] === after[0] && next[1] <= after[1])))
+      invalidDebateData('camera');
     if (
       new Set(page.rows.map((row) => `${row.root?.value}|${row.intervention?.value}`)).size <
       pageSize

@@ -8,7 +8,6 @@ import {
   billAfter,
   billDate,
   billDetailCache,
-  buildBillCollectionQuery,
   compareBillOrder,
   dateFilters,
   invalidBillData,
@@ -16,6 +15,8 @@ import {
   osr,
   prefixesFor,
   readBillCollection,
+  senateCollectionLastOffset,
+  senateCollectionQuery,
   senateDdlBatch,
   senateDdlPrefix,
   senateIterPrefix,
@@ -24,9 +25,11 @@ import {
 } from './bill-query.js';
 import type { BillPhase, EnactedLaw } from './bill-schema.js';
 import { cameraText } from './camera-text.js';
+import { withinDeadline } from './deadline.js';
 import { canonicalBillPhase, type MemberId, parseBillKey } from './identifiers.js';
 import {
   batchSenateQuery,
+  encodePublishedLinkSpaces,
   select,
   senateGetUrlLength,
   senateGetUrlMaxBytes,
@@ -68,7 +71,6 @@ const titleWords = (title: string) =>
 const worstIterUri = `${senateIterPrefix}${'9'.repeat(12)}`;
 const worstBillBoundary: BillOrder = ['9999-12-31', worstIterUri];
 const worstSignedAfter = { root: worstIterUri, key: 'C.99999-quater-B' };
-const signatureContinuationReserve = `${senateDdlPrefix}999999||Presidente del Consiglio dei ministri (MELONI), Ministro dell'economia e delle finanze (GIORGETTI), Ministro della giustizia (NORDIO), Ministro delle infrastrutture e dei trasporti (SALVINI) e Ministro dell'interno (PIANTEDOSI)||||1|2026-12-31|2026-12-31`;
 
 /** Read phase titles using bounded CONTAINS prefilters and root-only keyset paging. */
 async function matchingTitleRoots(term: number, query: string, signal: AbortSignal) {
@@ -297,7 +299,8 @@ function readPhase(row: BillBindings, legislature: number): SenatePhase {
     invalidBillData('senato');
   const parsed = parseBillKey(`${legislature}:${phase}`);
   if (!parsed.key || !parsed.number) invalidBillData('senato');
-  const page_url = textField(row, 'page');
+  const page = textField(row, 'page');
+  const page_url = page && encodePublishedLinkSpaces(page);
   const nature = textField(row, 'nature');
   const initiative = textField(row, 'initiative');
   const presented_on = billDate(row, 'presented');
@@ -448,8 +451,6 @@ function senateMember(row: BillBindings, field = 'member') {
   return id ? `senato:${id}` : undefined;
 }
 
-const names =
-  'OPTIONAL { ?member foaf:firstName ?given; foaf:lastName ?family } OPTIONAL { ?member rdfs:label ?label }';
 const defaultNameFields = { given: 'given', family: 'family', label: 'label', name: 'name' };
 const signatureNameFields = { given: 'g', family: 'f', label: 'l', name: 'n' };
 function nameOf(row: BillBindings, fields = defaultNameFields) {
@@ -465,52 +466,79 @@ function nameOf(row: BillBindings, fields = defaultNameFields) {
   );
 }
 
-const signaturesColumns = '?m ?n ?g ?f ?l ?p ?a ?w';
-const signaturesPattern =
-  '?root osr:iniziativa ?s . OPTIONAL{?s osr:senatore ?m . OPTIONAL{?m foaf:firstName ?g;foaf:lastName ?f}OPTIONAL{?m rdfs:label ?l}}OPTIONAL{?s osr:presentatore ?n}OPTIONAL{?s osr:primoFirmatario ?p}OPTIONAL{?s osr:dataAggiuntaFirma ?a}OPTIONAL{?s osr:dataRitiroFirma ?w}';
+/** Projected columns and pattern of each nested collection read for a batch of phase roots. */
+const phaseCollections = {
+  texts: [
+    '?kind ?text',
+    '?root ?kind ?text . FILTER(?kind IN (osr:testoPresentato,osr:testoApprovato,osr:URLTesto,osr:URLTestoXml))',
+  ],
+  signatures: [
+    '?m ?n ?g ?f ?l ?p ?a ?w',
+    '?root osr:iniziativa ?s . OPTIONAL{?s osr:senatore ?m . OPTIONAL{?m foaf:firstName ?g;foaf:lastName ?f}OPTIONAL{?m rdfs:label ?l}}OPTIONAL{?s osr:presentatore ?n}OPTIONAL{?s osr:primoFirmatario ?p}OPTIONAL{?s osr:dataAggiuntaFirma ?a}OPTIONAL{?s osr:dataRitiroFirma ?w}',
+  ],
+  /**
+   * On a Camera phase the Senate index links no senator to an appointment and publishes only the
+   * appointment's own label (`On. <name>`), read as ?n.
+   */
+  appointments: [
+    '?member ?given ?family ?label ?role ?date ?n',
+    '?root osr:relatore ?a . OPTIONAL{?a osr:senatore ?member . OPTIONAL{?member foaf:firstName ?given;foaf:lastName ?family}OPTIONAL{?member rdfs:label ?label}}OPTIONAL{?a rdfs:label ?n}OPTIONAL{?a osr:tipoRelatore ?role}OPTIONAL{?a osr:dataNomina ?date}',
+  ],
+  assignments: [
+    '?committee ?type ?label ?sede ?date',
+    '?root osr:assegnazione ?a . OPTIONAL { ?a osr:organo ?committee } OPTIONAL { ?a rdfs:label ?label } OPTIONAL { ?a osr:tipoCommissione ?type } OPTIONAL { ?a osr:sede ?sede } OPTIONAL { ?a osr:dataAssegnazione ?date }',
+  ],
+} as const satisfies Record<string, readonly [columns: string, pattern: string]>;
 
-/** Expand published URNs, signatures, rapporteurs, and assignments in URL-budgeted GET batches. */
-export async function hydrateSenateBills(phases: readonly SenatePhase[], signal: AbortSignal) {
-  const hydrated = new Map<string, BillPhase>();
-  const batches = batchSenateQuery(phases, (batch) =>
-    buildBillCollectionQuery(
-      'senato',
-      signaturesColumns,
-      `${signaturesPattern} ${senateDdlBatch(
-        batch.map(({ uri }) => uri),
-        'root',
-      )}`,
-      signatureContinuationReserve,
-    ),
+/** One deadline for every batch, page, and retry of a bill's Senate hydration, inside the 60 s client timeout. */
+const senateHydrationBudgetMs = 30_000;
+
+/**
+ * Expand published URNs, signatures, rapporteurs, and assignments in GET batches sized so the
+ * deepest page any collection walk can request (OFFSET 9500) stays within the URL budget.
+ * Throws upstream_timeout when the hydration deadline expires; caller cancellation propagates.
+ */
+export function hydrateSenateBills(phases: readonly SenatePhase[], signal: AbortSignal) {
+  const batches = batchSenateQuery(phases, (batch) => {
+    const roots = senateDdlBatch(batch.map(({ uri }) => uri));
+    return Object.values(phaseCollections)
+      .map(([columns, pattern]) =>
+        senateCollectionQuery(columns, `${pattern} ${roots}`, senateCollectionLastOffset),
+      )
+      .reduce((longest, query) =>
+        senateGetUrlLength(query) > senateGetUrlLength(longest) ? query : longest,
+      );
+  });
+  return withinDeadline(
+    signal,
+    senateHydrationBudgetMs,
+    {
+      chamber: 'senato',
+      message: `Senate bill hydration did not finish within ${senateHydrationBudgetMs / 1000} s.`,
+      recovery: phases.some(({ chamber }) => chamber === 'camera')
+        ? 'Retry the bill later. A Camera phase key returns the Camera record while the Senate is slow.'
+        : 'Retry the bill later.',
+    },
+    async (bounded) => {
+      const hydrated = new Map<string, BillPhase>();
+      for (const batch of batches) {
+        for (const [uri, phase] of await hydrateSenateBatch(batch.items, bounded))
+          hydrated.set(uri, phase);
+      }
+      return hydrated;
+    },
   );
-  for (const batch of batches) {
-    for (const [uri, phase] of await hydrateSenateBatch(batch.items, signal))
-      hydrated.set(uri, phase);
-  }
-  return hydrated;
 }
 
 async function hydrateSenateBatch(phases: readonly SenatePhase[], signal: AbortSignal) {
-  const roots = senateDdlBatch(
-    phases.map(({ uri }) => uri),
-    'root',
-  );
-  const read = (fields: string, body: string) =>
-    readBillCollection('senato', fields, `${body} ${roots}`, signal);
+  const roots = senateDdlBatch(phases.map(({ uri }) => uri));
+  const read = ([columns, pattern]: readonly [string, string]) =>
+    readBillCollection('senato', columns, `${pattern} ${roots}`, signal);
   const [texts, signatures, appointments, assignments] = await Promise.all([
-    read(
-      '?kind ?text',
-      '?root ?kind ?text . FILTER(?kind IN (osr:testoPresentato,osr:testoApprovato,osr:URLTesto,osr:URLTestoXml))',
-    ),
-    read(signaturesColumns, signaturesPattern),
-    read(
-      '?member ?given ?family ?label ?role ?date',
-      `?root osr:relatore ?a . ?a osr:senatore ?member . ${names} OPTIONAL { ?a osr:tipoRelatore ?role } OPTIONAL { ?a osr:dataNomina ?date }`,
-    ),
-    read(
-      '?committee ?type ?label ?sede ?date',
-      '?root osr:assegnazione ?a . OPTIONAL { ?a osr:organo ?committee } OPTIONAL { ?a rdfs:label ?label } OPTIONAL { ?a osr:tipoCommissione ?type } OPTIONAL { ?a osr:sede ?sede } OPTIONAL { ?a osr:dataAssegnazione ?date }',
-    ),
+    read(phaseCollections.texts),
+    read(phaseCollections.signatures),
+    read(phaseCollections.appointments),
+    read(phaseCollections.assignments),
   ]);
   return new Map(
     phases.map(({ shortTitle: _shortTitle, laws: _laws, ...phase }) => {
@@ -525,7 +553,8 @@ async function hydrateSenateBatch(phases: readonly SenatePhase[], signal: AbortS
               const kind = row.kind?.value.split('/').at(-1);
               if (!reference || !kind) return [];
               if (reference.startsWith('urn:')) return [{ kind, urn: reference }];
-              if (/^https?:\/\//iu.test(reference)) return [{ kind, url: reference }];
+              if (/^https?:\/\//iu.test(reference))
+                return [{ kind, url: encodePublishedLinkSpaces(reference) }];
               return [];
             }),
           ),
@@ -550,7 +579,8 @@ async function hydrateSenateBatch(phases: readonly SenatePhase[], signal: AbortS
           ),
           rapporteurs: uniqueRecords(
             rowsOf(appointments).flatMap((row) => {
-              const name = nameOf(row);
+              // A linked senator's names win over the appointment label ("Sen. …" on a Senate phase).
+              const name = nameOf(row) ?? textField(row, 'n');
               if (!name) return [];
               const member_id = senateMember(row);
               const role = textField(row, 'role');

@@ -1,11 +1,11 @@
 /** @fileoverview Verify official Senate links to Camera people in both directions. */
 
+import { cameraWhere } from './camera-sparql.js';
 import { cameraDeputyPrefix, type MemberId, parseMemberId } from './identifiers.js';
 import type { Notice } from './pagination.js';
 import { batchSenateQuery, type Chamber, select, sparqlPrefixes } from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
 
-export const cameraGraph = 'http://dati.camera.it/ocd/';
 export const cameraDeputy =
   '?person a foaf:Person; ocd:rif_mandatoCamera ?mandate . ?deputy a ocd:deputato; ocd:rif_mandatoCamera ?mandate; ocd:rif_leg ?term .';
 export const senateMandate =
@@ -88,7 +88,7 @@ async function verifiedDeputies(uris: readonly string[], signal: AbortSignal) {
   if (!uris.length) return new Map<string, MemberId>();
   const rows = await memberRows(
     'camera',
-    `SELECT DISTINCT ?deputy ?person FROM <${cameraGraph}> WHERE { VALUES ?deputy { ${uris.map((uri) => `<${uri}>`).join(' ')} } ${cameraDeputy} }`,
+    `SELECT DISTINCT ?deputy ?person ${cameraWhere(`VALUES ?deputy { ${uris.map((uri) => `<${uri}>`).join(' ')} } ${cameraDeputy}`)}`,
     signal,
   );
   const verified = new Map<string, MemberId>();

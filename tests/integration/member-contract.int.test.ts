@@ -1,6 +1,6 @@
 /** @fileoverview Member searches and profiles at the SPARQL transport boundary. */
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getMemberTool } from '@/mcp-server/tools/definitions/get-member.tool.js';
 import { searchMembersTool } from '@/mcp-server/tools/definitions/search-members.tool.js';
 import { governmentRole } from '@/services/parliament/member-profile.js';
@@ -303,9 +303,11 @@ it('uses the current term and resumes tied names without dropping either member'
     if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
     if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri')) {
       expect(query).toContain(`FILTER(?term = <${term(19).value}>)`);
-      expect(query).toContain('BOUND(?mandateActiveStart)');
+      expect(query).toContain('BIND(STR(?mandateActiveStart) AS ?mandateActiveStartDay)');
       expect(query).toContain('!BOUND(?mandateActiveEnd)');
-      expect(query).toContain('STR(?mandateActiveStart) <= "20260909"');
+      expect(query).toContain(
+        'BOUND(?mandateActiveStartDay) && ?mandateActiveStartDay <= "20260909"',
+      );
       if (query.includes(`?uri > "${otherPerson}"`)) return [];
       if (query.includes(`?uri > "${person}"`)) return [candidate(otherPerson)];
       return [candidate(person), candidate(otherPerson)];
@@ -431,43 +433,58 @@ it('returns a recoverable missing member and rejects invalid selectors before HT
   expect(requests).toHaveLength(requestCount);
 });
 
-it('counts first and other signatures while omitting votes for an early legislature', async () => {
-  const historicalTerm = `${camera}legislatura.rdf/repubblica_07`;
-  const own = { person: uri(`${camera}persona.rdf/p330009`) };
-  installSparqlFixture((query, chamber) => {
-    if (chamber === 'senato' && query.includes('SELECT DISTINCT ?person ?target')) return [];
-    expect(chamber).toBe('camera');
-    if (query.includes('SELECT DISTINCT ?person ?given'))
-      return [{ ...own, given: literal('Maria'), surname: literal('Verdi') }];
-    if (query.includes('SELECT DISTINCT ?person ?mandate'))
-      return [
-        { ...own, mandate: uri(`${camera}mandatoCamera.rdf/m330009_7`), term: uri(historicalTerm) },
-      ];
-    if (query.includes('SELECT DISTINCT ?person ?org')) return [];
-    if (query.includes('SELECT ?root (MAX(IF(?role')) {
-      expect(query).toContain(historicalTerm);
-      return [
-        { root: uri(`${camera}attocamera.rdf/ac07_102`), first: literal('1') },
-        { root: uri(`${camera}attocamera.rdf/ac07_103`), first: literal('0') },
-        { root: uri(`${camera}attocamera.rdf/ac07_104`), first: literal('0') },
-      ];
-    }
-    if (query.includes('SELECT (COUNT(DISTINCT ?act) AS ?count)'))
-      return [{ count: literal(query.includes(historicalTerm) ? '3' : '0') }];
-    throw new Error(`Unexpected historical activity request ${query}`);
-  });
-  const result = await runToolContract(getMemberTool, {
-    member_id: 'camera:330009',
-    legislature: 7,
-  });
-  expect(expectParity(result)).toMatchObject({
-    found: true,
-    legislature_applied: 7,
-    activity: { bills: { first_signatory: 1, co_signatory: 2 }, questions: 3 },
-    notices: [{ code: 'activity_coverage', reference_topic: 'legislatures' }],
-  });
-  expect(result.structuredContent).not.toHaveProperty('activity.votes');
-});
+// Distinct people keep the cached activity of one case out of the other.
+it.each([
+  [3, '330009'],
+  [0, '330010'],
+])(
+  'counts signatures and %i questions without votes for an early legislature',
+  async (questions, id) => {
+    const historicalTerm = `${camera}legislatura.rdf/repubblica_07`;
+    const own = { person: uri(`${camera}persona.rdf/p${id}`) };
+    installSparqlFixture((query, chamber) => {
+      if (chamber === 'senato' && query.includes('SELECT DISTINCT ?person ?target')) return [];
+      expect(chamber).toBe('camera');
+      if (query.includes('SELECT DISTINCT ?person ?given'))
+        return [{ ...own, given: literal('Maria'), surname: literal('Verdi') }];
+      if (query.includes('SELECT DISTINCT ?person ?mandate'))
+        return [
+          {
+            ...own,
+            mandate: uri(`${camera}mandatoCamera.rdf/m${id}_7`),
+            term: uri(historicalTerm),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?person ?org')) return [];
+      if (query.includes('SELECT ?root (MAX(IF(?role')) {
+        expect(query).toContain(historicalTerm);
+        return [
+          { root: uri(`${camera}attocamera.rdf/ac07_102`), first: literal('1') },
+          { root: uri(`${camera}attocamera.rdf/ac07_103`), first: literal('0') },
+          { root: uri(`${camera}attocamera.rdf/ac07_104`), first: literal('0') },
+        ];
+      }
+      // The Camera count sums one per distinct act, grouped by term: no match returns no row.
+      if (query.includes('SELECT ?term (SUM(1) AS ?count)')) {
+        expect(query).toContain('{ SELECT DISTINCT ?act ?term WHERE {');
+        expect(query).toContain(historicalTerm);
+        return questions ? [{ term: uri(historicalTerm), count: literal(String(questions)) }] : [];
+      }
+      throw new Error(`Unexpected historical activity request ${query}`);
+    });
+    const result = await runToolContract(getMemberTool, {
+      member_id: `camera:${id}`,
+      legislature: 7,
+    });
+    expect(expectParity(result)).toMatchObject({
+      found: true,
+      legislature_applied: 7,
+      activity: { bills: { first_signatory: 1, co_signatory: 2 }, questions },
+      notices: [{ code: 'activity_coverage', reference_topic: 'legislatures' }],
+    });
+    expect(result.structuredContent).not.toHaveProperty('activity.votes');
+  },
+);
 
 it('returns a capped empty member page and rejects a group from the wrong chamber', async () => {
   const requests = installSparqlFixture((query, chamber) => {
@@ -498,6 +515,105 @@ it('returns a capped empty member page and rejects a group from the wrong chambe
   expect(resultText(invalid)).toContain('different chamber');
   expect(requests).toHaveLength(beforeInvalid);
 });
+
+it.each([
+  ['gr01', [group]],
+  ['gr99', []],
+])('resolves the Camera group_id %s before searching its current members', async (key, orgs) => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-10T12:00:00Z'));
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('camera');
+    if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
+    if (query.includes('SELECT DISTINCT ?org')) {
+      expect(query).toContain(
+        `WHERE { GRAPH <${camera}> { ?org a ocd:gruppoParlamentare . FILTER(STRENDS(STR(?org), "/${key}")) } } LIMIT 2`,
+      );
+      return orgs.map((org) => ({ org: uri(org) }));
+    }
+    if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri')) {
+      expect(query).toContain(`?adhesion ocd:rif_gruppoParlamentare <${group}> .`);
+      expect(query).toContain(
+        'BIND(STR(?groupActiveStart) AS ?groupActiveStartDay) BIND(IF(!BOUND(?groupActiveEnd), "", STR(?groupActiveEnd)) AS ?groupActiveEndDay)',
+      );
+      expect(query).toContain(
+        'FILTER(BOUND(?groupActiveStartDay) && ?groupActiveStartDay <= "20261210" && (?groupActiveEndDay = "" || ?groupActiveEndDay >= "20261210"))',
+      );
+      return [];
+    }
+    throw new Error(`Unexpected group search request ${query}`);
+  });
+  const result = await runToolContract(searchMembersTool, {
+    chamber: 'camera',
+    group_id: `camera:${key}`,
+    current: true,
+  });
+  if (orgs.length) {
+    expect(expectParity(result)).toMatchObject({
+      items: [],
+      legislature_applied: 19,
+      next_cursor: null,
+      notices: [{ code: 'no_matches' }],
+    });
+    expect(requests.map(({ query }) => /SELECT DISTINCT \?\w+/u.exec(query)?.[0])).toEqual([
+      'SELECT DISTINCT ?org',
+      'SELECT DISTINCT ?person',
+    ]);
+  } else {
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_selector', field: 'group_id' } },
+    });
+    expect(resultText(result)).toContain('published group key');
+  }
+});
+
+// Each case searches its own word, so the cached match check of one stays out of the other.
+it.each([
+  [true, 'rossi', ['camera:301558']],
+  [false, 'ada', ['camera:301558', 'senato:4512']],
+])(
+  'checks a Senate row’s verified Camera counterpart against the search (Camera match: %s)',
+  async (matches, word, keys) => {
+    const requests = installSparqlFixture((query, chamber) => {
+      const own = { person: uri(chamber === 'camera' ? person : senator) };
+      if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
+      if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+      if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri'))
+        return [{ ...own, last: literal('rossi'), first: literal('ada'), uri: literal(person) }];
+      if (query.includes('SELECT ?p ?l ?f ?u'))
+        return [{ p: uri(senator), l: literal('rossi'), f: literal('ada'), u: literal(senator) }];
+      if (query.includes('SELECT DISTINCT ?person ?mandate ?target'))
+        return [{ ...own, mandate: uri(`${senate}mandato/C_18_4512_1`), target: uri(deputy) }];
+      if (query.includes('SELECT DISTINCT ?deputy ?person'))
+        return [{ ...own, deputy: uri(deputy) }];
+      if (query.includes('SELECT DISTINCT ?person WHERE { GRAPH')) {
+        expect(chamber).toBe('camera');
+        expect(query).toContain(`VALUES ?person { <${person}> }`);
+        expect(query).toContain(`FILTER(?term = <${term(19).value}>)`);
+        expect(query).toContain(
+          'BIND(LCASE(STR(?given)) AS ?givenName) BIND(LCASE(STR(?surname)) AS ?surnameName)',
+        );
+        expect(query).toContain(
+          `FILTER(CONTAINS(?givenName, "${word}") || CONTAINS(?surnameName, "${word}"))`,
+        );
+        return matches ? [own] : [];
+      }
+      if (query.includes('SELECT DISTINCT ?person ?given'))
+        return [{ ...own, given: literal('Ada'), surname: literal('Rossi') }];
+      return [];
+    });
+    const result = await runToolContract(searchMembersTool, {
+      chamber: 'both',
+      legislature: 19,
+      query: word,
+    });
+    const data = searchMembersTool.output.parse(expectParity(result));
+    expect(data.items.map(({ member_id }) => member_id)).toEqual(keys);
+    expect(
+      requests.filter(({ query }) => query.includes('SELECT DISTINCT ?person WHERE { GRAPH')),
+    ).toHaveLength(1);
+  },
+);
 
 it('keeps active Senate group search, cursor continuation, and hydration within the Senate GET URL budget', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -1007,6 +1123,205 @@ it('resolves Senate current_group on today for renamed groups while preserving d
       { key: 'senato:56', legislature: 19, name: 'Forza Italia Berlusconi Presidente' },
       { key: 'senato:56', legislature: 19, name: 'Forza Italia - Berlusconi Presidente - PPE' },
     ],
+  });
+});
+
+/** Keep only the variables a SELECT projects, as the endpoint does. */
+function projected(query: string, rows: Record<string, { type: string; value: string }>[]) {
+  const head = /SELECT DISTINCT ((?:\?\w+\s+)+)WHERE/u.exec(query)?.[1] ?? '';
+  const vars = new Set(head.match(/\?\w+/gu)?.map((name) => name.slice(1)));
+  return rows.map((row) =>
+    Object.fromEntries(Object.entries(row).filter(([key]) => vars.has(key))),
+  );
+}
+
+describe('Senate organization renames in itparl_get_member (#43)', () => {
+  it('splits renamed group and committee adhesions at each rename and keeps the adhesion edges', async () => {
+    const own = { person: uri(`${senate}senatore/29406`) };
+    const azione = 'Azione-ItaliaViva-RenewEurope';
+    const centro = 'Italia Viva - Il Centro - Renew Europe';
+    const riformista = 'Italia Viva - Casa Riformista';
+    const ccd = 'Centro Cristiano Democratico';
+    const fcd = 'Federazione Cristiano Democratica - CCD';
+    const cdl = "CCD-Cristiani Democratici per la liberta'";
+    const infanzia = "Commissione parlamentare per l'infanzia";
+    const adolescenza = "Commissione parlamentare per l'infanzia e l'adolescenza";
+    const antimafia = "Commissione parlamentare d'inchiesta sul fenomeno della mafia";
+    const prima = '1ª Commissione permanente';
+    const adhesion = (org: string, term: string, role: string, start: string, end?: string) => ({
+      ...own,
+      org: uri(`${senate}${org}`),
+      term: literal(term),
+      role: literal(role),
+      start: literal(start),
+      ...(end && { end: literal(end) }),
+    });
+    /** One published row per [name, nameStart, nameEnd?] the adhesion's organization carried. */
+    const named = (base: ReturnType<typeof adhesion>, names: [string, string, string?][]) =>
+      names.map(([name, from, to]) => ({
+        ...base,
+        name: literal(name),
+        nameStart: literal(from),
+        ...(to && { nameEnd: literal(to) }),
+      }));
+    const secretary = adhesion('gruppo/91', '19', 'Segretario', '2022-10-19');
+    const oneDay = adhesion('gruppo/91', '19', 'Membro', '2022-10-18', '2022-10-18');
+    const edges = adhesion('gruppo/91', '19', 'Membro', '2023-11-08', '2026-06-15');
+    const returning = adhesion('gruppo/26', '13', 'Membro', '1996-05-01', '2001-05-29');
+    const groups = [
+      ...named(secretary, [
+        [riformista, '2026-06-15'],
+        [azione, '2022-10-13', '2023-11-08'],
+        [centro, '2023-11-09', '2026-06-14'],
+      ]),
+      ...named(oneDay, [[azione, '2022-10-13', '2023-11-08']]),
+      ...named(edges, [
+        [centro, '2023-11-09', '2026-06-14'],
+        [riformista, '2026-06-15'],
+        [azione, '2022-10-13', '2023-11-08'],
+      ]),
+      ...named(returning, [
+        [ccd, '1994-04-15', '1996-05-08'],
+        [fcd, '1996-05-09', '1998-04-20'],
+        [fcd, '1996-05-09', '1998-04-20'],
+        [cdl, '1998-04-21', '1998-07-20'],
+        [ccd, '1998-07-21', '2001-05-29'],
+      ]),
+    ];
+    const childhood = adhesion('commissione/4-27', '16', 'Membro', '2008-06-04', '2013-03-14');
+    const inquiry = adhesion('commissione/4-53', '16', 'Membro', '2008-11-05', '2013-03-14');
+    const first = adhesion('commissione/0-1', '5', 'Membro', '1968-06-05', '1972-05-24');
+    const fourteenth = adhesion('commissione/0-14', '18', 'Membro', '2018-06-21', '2022-10-13');
+    const overlap = adhesion('commissione/4-99', '19', 'Membro', '2023-01-10');
+    const committees = [
+      ...named(childhood, [
+        [adolescenza, '2009-08-03', '2013-03-14'],
+        [infanzia, '2001-04-02', '2009-08-02'],
+      ]),
+      ...named(inquiry, [[antimafia, '2008-11-11', '2013-03-14']]),
+      ...named(first, [
+        [prima, '1971-10-01', '2022-10-12'],
+        [prima, '1948-05-08', '1971-09-30'],
+      ]),
+      ...named(fourteenth, [
+        ['14ª Commissione permanente', '2018-03-23', '2022-10-12'],
+        ['4ª Commissione permanente', '2022-10-13'],
+      ]),
+      ...named(overlap, [
+        ['Comitato A', '2022-11-01', '2023-12-31'],
+        ['Comitato B', '2023-06-01'],
+      ]),
+    ];
+    const requests = installSparqlFixture((query, chamber) => {
+      expect(chamber).toBe('senato');
+      expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+      if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
+      if (query.includes('SELECT DISTINCT ?person ?given'))
+        return [{ ...own, given: literal('Silvia'), surname: literal('Fregolent') }];
+      if (query.includes('SELECT DISTINCT ?person ?mandate'))
+        return [
+          {
+            ...own,
+            mandate: uri(`${senate}mandato/S_19_29406_1`),
+            term: literal('19'),
+            start: literal('2022-10-13'),
+          },
+        ];
+      if (query.includes('osr:gruppo ?org')) return projected(query, groups);
+      if (query.includes('osr:commissione ?org')) return projected(query, committees);
+      throw new Error(`Unexpected renamed-organization request ${query}`);
+    });
+
+    const result = expectParity(
+      await runToolContract(getMemberTool, { member_id: 'senato:29406' }),
+    );
+    /** An expected row: [legislature, organization, name, start_on, end_on?], role Membro. */
+    const row = (
+      [legislature, org, name, start_on, end_on]: [number, string, string, string, string?],
+      role = 'Membro',
+    ) => ({
+      chamber: 'senato',
+      legislature,
+      key: `senato:${org}`,
+      name,
+      role,
+      start_on,
+      ...(end_on && { end_on }),
+    });
+    expect(result.group_adhesions).toEqual([
+      row([19, '91', azione, '2022-10-19', '2023-11-08'], 'Segretario'),
+      row([19, '91', centro, '2023-11-09', '2026-06-14'], 'Segretario'),
+      row([19, '91', riformista, '2026-06-15'], 'Segretario'),
+      row([19, '91', azione, '2022-10-18', '2022-10-18']),
+      row([19, '91', azione, '2023-11-08', '2023-11-08']),
+      row([19, '91', centro, '2023-11-09', '2026-06-14']),
+      row([19, '91', riformista, '2026-06-15', '2026-06-15']),
+      row([13, '26', ccd, '1996-05-01', '1996-05-08']),
+      row([13, '26', fcd, '1996-05-09', '1998-04-20']),
+      row([13, '26', cdl, '1998-04-21', '1998-07-20']),
+      row([13, '26', ccd, '1998-07-21', '2001-05-29']),
+    ]);
+    expect(result.committee_memberships).toEqual([
+      row([16, '4-27', infanzia, '2008-06-04', '2009-08-02']),
+      row([16, '4-27', adolescenza, '2009-08-03', '2013-03-14']),
+      row([16, '4-53', antimafia, '2008-11-05', '2013-03-14']),
+      row([5, '0-1', prima, '1968-06-05', '1972-05-24']),
+      row([18, '0-14', '14ª Commissione permanente', '2018-06-21', '2022-10-12']),
+      row([18, '0-14', '4ª Commissione permanente', '2022-10-13', '2022-10-13']),
+      row([19, '4-99', 'Comitato A', '2023-01-10', '2023-12-31']),
+      row([19, '4-99', 'Comitato B', '2023-06-01']),
+    ]);
+    expect(
+      requests
+        .filter(({ query }) => /osr:(?:gruppo|commissione) \?org/u.test(query))
+        .every(({ query }) => /SELECT DISTINCT \?person [^{]*\?nameStart \?nameEnd/u.test(query)),
+    ).toBe(true);
+  });
+});
+
+describe('itparl_get_member activity across merged Senate iters (#46)', () => {
+  it('counts a phase shared by merged iters once and a Senate co-signature as co-signatory', async () => {
+    const own = { person: uri(`${senate}senatore/32645`) };
+    const iter = (id: number) => uri(`${senate}iterDdl/${id}`);
+    installSparqlFixture((query, chamber) => {
+      expect(chamber).toBe('senato');
+      expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+      if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
+      if (query.includes('SELECT DISTINCT ?person ?given'))
+        return [{ ...own, given: literal('Giulia'), surname: literal('Bianchi') }];
+      if (query.includes('SELECT DISTINCT ?person ?mandate'))
+        return [
+          {
+            ...own,
+            mandate: uri(`${senate}mandato/S_19_32645_1`),
+            term: literal('19'),
+            start: literal('2022-10-13'),
+          },
+        ];
+      if (query.includes('osr:gruppo ?org') || query.includes('osr:commissione ?org')) return [];
+      if (query.includes('osr:senatore ?senator'))
+        return [
+          { root: iter(52019), key: literal('S.427'), first: literal('1') },
+          ...[52019, 52731, 53104, 53107].map((id) => ({
+            root: iter(id),
+            key: literal('C.2197'),
+            first: literal('1'),
+          })),
+          { root: iter(61000), key: literal('S.900') },
+        ];
+      if (query.includes('?published')) return [];
+      if (query.includes('?act')) return [{ count: literal('0') }];
+      throw new Error(`Unexpected member activity request ${query}`);
+    });
+    const result = await runToolContract(getMemberTool, {
+      member_id: 'senato:32645',
+      legislature: 19,
+    });
+    expect(expectParity(result)).toMatchObject({
+      found: true,
+      legislature_applied: 19,
+      activity: { bills: { first_signatory: 1, co_signatory: 1 }, questions: 0 },
+    });
   });
 });
 

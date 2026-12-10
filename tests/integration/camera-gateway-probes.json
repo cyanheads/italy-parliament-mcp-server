@@ -1,0 +1,122 @@
+[
+  {
+    "label": "a ; beside FROM",
+    "verdict": "refused",
+    "forms": ["FROM"],
+    "query": "PREFIX ocd: <http://dati.camera.it/ocd/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?person ?given ?surname FROM <http://dati.camera.it/ocd/> WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person foaf:firstName ?given; foaf:surname ?surname . }"
+  },
+  {
+    "label": "a # IRI beside FROM",
+    "verdict": "refused",
+    "forms": ["FROM"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?value ?d FROM <http://dati.camera.it/ocd/> WHERE { VALUES ?value { <http://dati.camera.it/ocd/seduta.rdf/s19_753#resoconto> } ?value dc:date ?d . }"
+  },
+  {
+    "label": "COALESCE before a space",
+    "verdict": "refused",
+    "forms": ["FROM", "COALESCE"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person (COALESCE (STR(?given), \"\") AS ?g) FROM <http://dati.camera.it/ocd/> WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } OPTIONAL { ?person foaf:firstName ?given } }"
+  },
+  {
+    "label": "CONCAT",
+    "verdict": "refused",
+    "forms": ["FROM", "CONCAT"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person (CONCAT(STR(?a), \"x\") AS ?k) FROM <http://dati.camera.it/ocd/> WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person dc:title ?a . }"
+  },
+  {
+    "label": "GROUP_CONCAT",
+    "verdict": "refused",
+    "forms": ["CONCAT"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT ?person (GROUP_CONCAT(?given) AS ?names) WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person foaf:firstName ?given . } } GROUP BY ?person"
+  },
+  {
+    "label": "COUNT",
+    "verdict": "refused",
+    "forms": ["COUNT"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT ?person (COUNT(?m) AS ?n) WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person ?role ?m . } } GROUP BY ?person"
+  },
+  {
+    "label": "SUBSTR",
+    "verdict": "refused",
+    "forms": ["SUBSTR"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> SELECT ?person (SUBSTR(STR(?given), 1, 3) AS ?p) WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person foaf:firstName ?given . } }"
+  },
+  {
+    "label": "IF led by BOUND",
+    "verdict": "refused",
+    "forms": ["function-led IF"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person (IF(BOUND(?given), STR(?given), \"\") AS ?g) WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } OPTIONAL { ?person foaf:firstName ?given } }"
+  },
+  {
+    "label": "IF led by STR",
+    "verdict": "refused",
+    "forms": ["FROM", "function-led IF"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person (IF(STR(?given) = \"a\", 1, 0) AS ?g) FROM <http://dati.camera.it/ocd/> WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } OPTIONAL { ?person foaf:firstName ?given } }"
+  },
+  {
+    "label": "a date range over STR results",
+    "verdict": "refused",
+    "forms": ["&&/|| chain over a STR, REGEX, or cast result"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person ocd:rif_mandatoCamera ?m . ?m dc:date ?d . FILTER(STR(?d) >= \"20000101\" && STR(?d) <= \"20991231\") } }"
+  },
+  {
+    "label": "a REGEX result in a chain",
+    "verdict": "refused",
+    "forms": ["&&/|| chain over a STR, REGEX, or cast result"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person ?role ?given . FILTER(REGEX(STR(?given), \"^\\\\s*S[.]\\\\s*[0-9]\", \"i\") && STRSTARTS(STR(?person), \"http\") && CONTAINS(LCASE(?given), \"a\")) } }"
+  },
+  {
+    "label": "a keyset over STR results",
+    "verdict": "refused",
+    "forms": ["&&/|| chain over a STR, REGEX, or cast result"],
+    "query": "PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX osr:<http://dati.senato.it/osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX dcterms:<http://purl.org/dc/terms/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/> SELECT DISTINCT ?act ?number ?kind ?term ?day WHERE { GRAPH <http://dati.camera.it/ocd/> { ?act a ocd:aic ; dc:type ?kind ; ocd:rif_leg ?term ; dc:identifier ?number . OPTIONAL { ?act ocd:startDate ?day } FILTER(?term=<http://dati.camera.it/ocd/legislatura.rdf/repubblica_19>) FILTER(LCASE(STR(?kind))=\"interpellanza\") ?act (ocd:primo_firmatario|ocd:altro_firmatario) ?deputy . FILTER(?deputy = <http://dati.camera.it/ocd/persona.rdf/p302021> || STRSTARTS(STR(?deputy),\"http://dati.camera.it/ocd/deputato.rdf/d302021_\")) ?act ocd:concluso ?done . FILTER(STR(?done)=\"0\") FILTER(!BOUND(?day) || STR(?day)<\"20261022\" || (STR(?day)=\"20261022\" && STR(?act)<\"http://dati.camera.it/ocd/aic.rdf/aic2_00998_19\")) } } ORDER BY DESC(?day) DESC(STR(?act)) LIMIT 2"
+  },
+  {
+    "label": "a ; inside GRAPH",
+    "verdict": "passed",
+    "forms": [],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> SELECT DISTINCT ?person ?given ?surname WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person foaf:firstName ?given ; foaf:surname ?surname . } }"
+  },
+  {
+    "label": "STRLEN",
+    "verdict": "passed",
+    "forms": [],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> SELECT ?person (STRLEN(STR(?given)) AS ?n) WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person foaf:firstName ?given . } }"
+  },
+  {
+    "label": "one full-IRI cast inside GRAPH",
+    "verdict": "passed",
+    "forms": [],
+    "query": "PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?v WHERE { GRAPH <http://dati.camera.it/ocd/> { ?v a ocd:votazione . OPTIONAL { ?v dc:date ?rawDate } FILTER(<http://www.w3.org/2001/XMLSchema#integer>(?rawDate) >= 20250101) } } LIMIT 26"
+  },
+  {
+    "label": "IF led by !BOUND beside FROM",
+    "verdict": "passed",
+    "forms": ["FROM"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person (IF(!BOUND(?given), \"\", STR(?given)) AS ?g) FROM <http://dati.camera.it/ocd/> WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } OPTIONAL { ?person foaf:firstName ?given } }"
+  },
+  {
+    "label": "SUM(1) over SELECT DISTINCT beside FROM",
+    "verdict": "passed",
+    "forms": ["FROM"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT ?position (SUM(1) AS ?count) FROM <http://dati.camera.it/ocd/> WHERE { { SELECT DISTINCT ?v ?position WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?ballot ocd:rif_deputato ?person . ?ballot ocd:rif_votazione ?v . ?ballot dc:type ?position . } } } GROUP BY ?position"
+  },
+  {
+    "label": "bound keys in a tuple continuation beside FROM",
+    "verdict": "passed",
+    "forms": ["FROM"],
+    "query": "PREFIX foaf:<http://xmlns.com/foaf/0.1/> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX dc:<http://purl.org/dc/elements/1.1/> SELECT DISTINCT ?person ?x FROM <http://dati.camera.it/ocd/> WHERE { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person dc:title ?x . BIND(STR(?person) AS ?k1) BIND(STR(?x) AS ?k2) FILTER(?k1 > \"a\" || (?k1 = \"a\" && ?k2 > \"b\")) } ORDER BY ASC(?k1) ASC(?k2) LIMIT 500"
+  },
+  {
+    "label": "casts and a STR result after a number",
+    "verdict": "passed",
+    "forms": ["&&/|| chain over a STR, REGEX, or cast result"],
+    "query": "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> PREFIX ocd:<http://dati.camera.it/ocd/> PREFIX osr:<http://dati.senato.it/osr/> PREFIX dc:<http://purl.org/dc/elements/1.1/> PREFIX rdfs:<http://www.w3.org/2000/01/rdf-schema#> PREFIX foaf:<http://xmlns.com/foaf/0.1/> SELECT DISTINCT ?root ?term ?sitting ?day WHERE { GRAPH <http://dati.camera.it/ocd/> { ?debate a ocd:dibattito ; ocd:rif_discussione ?root ; ocd:rif_leg ?term . ?root ocd:rif_seduta ?sitting . FILTER(?term = <http://dati.camera.it/ocd/legislatura.rdf/repubblica_19>) { ?sitting dc:date ?day } UNION { ?debate ocd:startDate ?day . FILTER NOT EXISTS { ?sitting dc:date ?publishedDay } } FILTER(xsd:integer(?day) >= 20250924) FILTER(xsd:integer(?day) <= 20250924) FILTER(xsd:integer(?day) < 20250924 || (xsd:integer(?day) = 20250924 && STR(?root) < \"http://dati.camera.it/ocd/discussione.rdf/disIdDib188798_19\")) } } ORDER BY DESC(xsd:integer(?day)) DESC(STR(?root)) LIMIT 2"
+  },
+  {
+    "label": "COUNT without PREFIX declarations",
+    "verdict": "passed",
+    "forms": ["COUNT"],
+    "query": "SELECT ?person (COUNT(?m) AS ?n) WHERE { GRAPH <http://dati.camera.it/ocd/> { VALUES ?person { <http://dati.camera.it/ocd/persona.rdf/p302741> } ?person ?role ?m . } } GROUP BY ?person"
+  }
+]

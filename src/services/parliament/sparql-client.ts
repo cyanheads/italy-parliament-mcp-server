@@ -75,7 +75,7 @@ export function sourcesFor(chambers: readonly Chamber[]): z.infer<typeof sourceS
 const iri = z.string().regex(/^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|^\\`]*$/u);
 const spacedWebLink = /^https?:\/\/[^\s/?#]+[/?#]/iu;
 
-/** Encode the literal spaces found in Camera web links, retaining the published URL spelling. */
+/** Encode the literal spaces found in published web links, retaining the published URL spelling. */
 export function encodePublishedLinkSpaces(value: string): string {
   return spacedWebLink.test(value) ? value.replaceAll(' ', '%20') : value;
 }
@@ -112,6 +112,11 @@ export interface AskResult {
 }
 
 export interface QueryOptions {
+  /**
+   * Extra cache-key material for a query whose answer depends on an earlier read, such as an
+   * OFFSET page keyed to the row the previous page ended on.
+   */
+  cacheScope?: string;
   maxResponseBytes?: number;
   raw?: boolean;
   timeoutMs?: number;
@@ -132,7 +137,7 @@ const askEnvelope = z
   })
   .transform(({ boolean }) => ({ boolean }));
 
-function parseSelect(chamber: Chamber, payload: unknown): SelectResult | undefined {
+function parseSelect(payload: unknown): SelectResult | undefined {
   const parsed = selectEnvelope.safeParse(payload);
   if (!parsed.success) return;
   const variables = parsed.data.head.vars;
@@ -149,13 +154,7 @@ function parseSelect(chamber: Chamber, payload: unknown): SelectResult | undefin
       const { type, value } = parsedTerm.data;
       if (type === 'uri' && !iri.safeParse(value).success) {
         const encoded = encodePublishedLinkSpaces(value);
-        if (
-          chamber !== 'camera' ||
-          encoded === value ||
-          !iri.safeParse(encoded).success ||
-          !URL.canParse(encoded)
-        )
-          return;
+        if (encoded === value || !iri.safeParse(encoded).success || !URL.canParse(encoded)) return;
       }
       const datatype = 'datatype' in parsedTerm.data ? parsedTerm.data.datatype : undefined;
       const language = 'xml:lang' in parsedTerm.data ? parsedTerm.data['xml:lang'] : undefined;
@@ -339,7 +338,7 @@ function invalidResponse(chamber: Chamber) {
   });
 }
 
-function unavailable(chamber: Chamber, raw: boolean, status?: number) {
+function unavailable(chamber: Chamber, raw: boolean, status?: number, retryAfterMs?: number) {
   return serviceUnavailable(`The ${chamber} SPARQL endpoint is unavailable.`, {
     chamber,
     reason: 'upstream_unavailable',
@@ -350,7 +349,36 @@ function unavailable(chamber: Chamber, raw: boolean, status?: number) {
       },
     }),
     ...(status !== undefined && { status }),
+    ...(retryAfterMs !== undefined && { retryAfter: Math.ceil(retryAfterMs / 1000) }),
   });
+}
+
+/**
+ * The F5 gateway in front of the Camera endpoint answers some valid SPARQL with HTTP 200 and a
+ * `Request Rejected` HTML page. The refusal is deterministic for the query text, so it is never
+ * retried: raw queries get `upstream_rejected_query`, and curated queries report the chamber as
+ * unavailable so a two-chamber first page can still degrade to its other half.
+ */
+const gatewayBlockPage = /<title>\s*Request Rejected\s*<\/title>/iu;
+const gatewayRefusals = new WeakSet<McpError>();
+
+/** Whether a curated read failed on a gateway refusal, which repeats for the same query. */
+export function isGatewayRefusal(error: unknown): boolean {
+  return error instanceof McpError && gatewayRefusals.has(error);
+}
+
+function gatewayRefused(chamber: Chamber, raw: boolean) {
+  const diagnostic = `The ${chamber} endpoint’s gateway refused the query with a Request Rejected page.`;
+  if (raw) return rejected(chamber, raw, 'upstream_rejected_query', diagnostic);
+  const refusal = serviceUnavailable(diagnostic, {
+    chamber,
+    reason: 'upstream_unavailable',
+    recovery: {
+      hint: 'The gateway refuses this query each time. Select the other chamber where supported.',
+    },
+  });
+  gatewayRefusals.add(refusal);
+  return refusal;
 }
 
 function timedOut(chamber: Chamber) {
@@ -383,11 +411,14 @@ function rejected(
 
 class RetryableRequest extends Error {
   readonly retryAfterMs: number;
+  /** The wait the publisher sent in Retry-After, reported on the final error. */
+  readonly publishedRetryAfterMs: number | undefined;
   readonly status: number | undefined;
 
-  constructor(retryAfterMs: number, status?: number) {
+  constructor(status?: number, publishedRetryAfterMs?: number) {
     super('SPARQL request can be retried.');
-    this.retryAfterMs = retryAfterMs;
+    this.retryAfterMs = publishedRetryAfterMs ?? 300;
+    this.publishedRetryAfterMs = publishedRetryAfterMs;
     this.status = status;
   }
 }
@@ -431,13 +462,15 @@ async function fetchQuery(
     response = await fetchUpstream(endpoint, init);
   } catch {
     signal.throwIfAborted();
-    throw new RetryableRequest(300);
+    throw new RetryableRequest();
   }
 
   const mime = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
   const status = response.status;
   const json = mime === jsonMime || mime === 'application/json';
-  const diagnostic = mime === 'text/plain' && (status === 400 || status === 500);
+  const gatewayPage =
+    chamber === 'camera' && status === 200 && (mime === 'text/plain' || mime === 'text/html');
+  const diagnostic = gatewayPage || (mime === 'text/plain' && (status === 400 || status === 500));
   if (!(response.ok && json) && !diagnostic) await discardBody(response.body);
   if (status === 429) {
     const retryAfterMs = retryAfter(response);
@@ -448,7 +481,7 @@ async function fetchQuery(
     });
   }
   if (status === 502 || status === 504) throw timedOut(chamber);
-  if (status === 503) throw new RetryableRequest(retryAfter(response) ?? 300, status);
+  if (status === 503) throw new RetryableRequest(status, retryAfter(response));
   if (diagnostic) {
     let prefix: string | undefined;
     try {
@@ -457,8 +490,17 @@ async function fetchQuery(
       signal.throwIfAborted();
       throw unavailable(chamber, raw, status);
     }
+    if (gatewayPage && gatewayBlockPage.test(prefix ?? '')) throw gatewayRefused(chamber, raw);
     if (status === 400 && /^\s*Virtuoso 37000 Error SP030\b/u.test(prefix ?? '')) {
       throw rejected(chamber, raw, 'query_syntax', 'Virtuoso SP030 syntax error.');
+    }
+    if (status === 400 && /^\s*Virtuoso 37000 Error SP031\b/u.test(prefix ?? '')) {
+      throw rejected(
+        chamber,
+        raw,
+        'upstream_rejected_query',
+        'Virtuoso SP031 query compilation error.',
+      );
     }
     if (status === 500 && /^\s*Virtuoso 22023 Error SR353\b/u.test(prefix ?? '')) {
       throw rejected(
@@ -509,7 +551,7 @@ async function fetchQuery(
     body = await readBody(response.body, maxResponseBytes, 'complete');
   } catch {
     signal.throwIfAborted();
-    throw new RetryableRequest(300);
+    throw new RetryableRequest();
   }
   if (body === undefined) throw responseTooLarge(chamber, maxResponseBytes);
   try {
@@ -528,6 +570,7 @@ async function query<T>(
   parse: (payload: unknown) => T | undefined,
 ): Promise<T> {
   const {
+    cacheScope = '',
     raw = false,
     ttlMs = oneHourMs,
     maxResponseBytes = responseMaxBytes,
@@ -537,7 +580,9 @@ async function query<T>(
   const signal = AbortSignal.any([caller, deadline]);
   const startedAt = performance.now();
   const key =
-    raw || ttlMs <= 0 ? undefined : JSON.stringify([chamber, form, ttlMs, maxResponseBytes, text]);
+    raw || ttlMs <= 0
+      ? undefined
+      : JSON.stringify([chamber, form, ttlMs, maxResponseBytes, text, cacheScope]);
   try {
     signal.throwIfAborted();
     if (key !== undefined) {
@@ -573,7 +618,7 @@ async function query<T>(
       } catch (error) {
         if (!(error instanceof RetryableRequest)) throw error;
         if (attempt || error.retryAfterMs >= timeoutMs - (performance.now() - startedAt)) {
-          throw unavailable(chamber, raw, error.status);
+          throw unavailable(chamber, raw, error.status, error.publishedRetryAfterMs);
         }
         await delay(error.retryAfterMs, undefined, { signal });
       }
@@ -592,9 +637,7 @@ export function select(
   signal: AbortSignal,
   options: QueryOptions = {},
 ): Promise<SelectResult> {
-  return query(chamber, 'select', text, signal, options, (payload) =>
-    parseSelect(chamber, payload),
-  );
+  return query(chamber, 'select', text, signal, options, (payload) => parseSelect(payload));
 }
 
 /** Retrieve a validated SPARQL ASK result, preserving false. */
