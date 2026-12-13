@@ -41,7 +41,7 @@ Linked open data from Italy’s two parliamentary chambers, the Camera dei deput
 | `itparl_get_vote` | Read one roll call: the published tally, each member’s position, and counts by parliamentary group |
 | `itparl_search_members` | Find deputies and senators by name, chamber, legislature, or parliamentary group |
 | `itparl_get_member` | Read a member’s mandates, group and committee history, government posts, and activity in one legislature |
-| `itparl_search_questions` | Find oversight acts such as questions and interpellations by type, signatory, addressee, or date |
+| `itparl_search_questions` | Find oversight acts such as questions and interpellations by act number, type, signatory, addressee, or date |
 | `itparl_search_debates` | Find Camera discussions and Senate interventions by sitting date, bill, or speaker |
 | `itparl_query_sparql` | Run a read-only SPARQL SELECT or ASK against one chamber’s endpoint |
 | `itparl_list_reference` | List identifier formats, legislatures, groups, committees, vocabularies, and SPARQL constraints |
@@ -96,14 +96,14 @@ Linked open data from Italy’s two parliamentary chambers, the Camera dei deput
 
 ### `itparl_search_questions` <sub>tool</sub>
 
-- `chamber`, `legislature`, `type` (from the `question_types` reference topic), signatory `member_id`, and presentation dates; `addressee` and `concluded` search the Camera only; up to 100 per page
+- `chamber`, `legislature`, exact published act `number` (preserving punctuation and leading zeroes), `type` (from the `question_types` reference topic), signatory `member_id`, and presentation dates; `addressee` and `concluded` search the Camera only; up to 100 per page
 - Camera acts start with legislature 7 and Senate acts with 13. The coverage notice names any filter or term that excludes a chamber. Each row links to its published text
 
 ---
 
 ### `itparl_search_debates` <sub>tool</sub>
 
-- `legislature`, sitting dates, `bill_key`, or `speaker_id`; title terms (`query`) and `sitting_key` search the Camera only; up to 100 per page
+- `legislature`, sitting dates, `bill_key`, or chamber-specific `speaker_id` (not crosswalked; incompatible chamber or Camera-only filter combinations fail validation); title terms (`query`) and `sitting_key` search the Camera only; up to 100 per page
 - Camera discussions list all identified speakers by default. With a Camera `speaker_id`, use `speakers: "matched"` for that deputy’s interventions or `"none"` for an empty speaker list. `speaker_count` counts distinct published identities before selection. Senate rows are single interventions with the senator and agenda item. Sittings link to their published PDF, stenographic record, or bulletin
 - Camera records are sparse for legislatures 11–12 and absent for 13, and recent ones can trail published votes by about two weeks
 
@@ -137,7 +137,7 @@ Parliament-specific:
 Agent-friendly output:
 
 - Coverage in the response: `notices` carry machine-readable codes for coverage gaps, ignored blank filters, clamped limits, and empty results, often with the `itparl_list_reference` topic to read next; `legislature_applied` and `limit_applied` echo what the server used
-- Graceful partial failure: when one chamber fails during a two-chamber search, the first page returns the other chamber’s results with a `partial_source_coverage` notice naming the missing chamber and the reason. Restart without a cursor to retry both. `itparl_get_bill` degrades the same way for its votes: when the Camera vote read fails on a call without a cursor, the bill returns with its Senate votes and a `partial_source_coverage` notice for `camera`, and `sources` lists only the chambers that contributed
+- Graceful partial failure: when one chamber fails during a two-chamber search, the first page returns the other chamber’s results with a `partial_source_coverage` notice naming the missing chamber and the reason. Restart without a cursor to retry both. `itparl_get_bill` degrades the same way on a Senate-indexed bill without a cursor: when Camera phase hydration or the Camera vote read fails, the bill returns with Senate-indexed phases (when Camera details failed) and Senate votes plus a `partial_source_coverage` notice for `camera`, and `sources` lists only the chambers that contributed. When a two-chamber current-legislature check degrades to one chamber, `partial_current_term_coverage` names the missing source across continuations
 - Filter-bound pagination: searches return 25 rows by default, and `next_cursor` carries the filters and contributing chambers, so a cursor sent with different filters fails as `invalid_cursor`
 - Discriminated results: `found: true | false` on bill, vote, and member lookups, and typed error reasons (`invalid_selector`, `invalid_cursor`, `upstream_timeout`, `upstream_rate_limited`, …) to branch on
 

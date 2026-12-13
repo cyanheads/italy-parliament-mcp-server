@@ -4,7 +4,7 @@ description: Trace an Italian bill across chambers, find who voted or spoke, or 
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -23,7 +23,7 @@ Use the official Camera and Senate linked data to trace parliamentary records. F
 
 ## Gates
 
-- Before reporting absence, check `sources`, coverage notices and the term’s published coverage. Follow each continuation through the last page. A partial first page pins its contributing sources for the rest of that search. Restart without its cursor to retry the missing source. The same holds for `itparl_get_bill`: when Camera votes could not be read, it returns the Senate votes with a `partial_source_coverage` notice for `camera`, so do not report the bill’s votes as complete. `sources` lists only the chambers that contributed, and a bill with no Camera phase takes its votes from the Senate alone. A Camera fallback in a modern bill search covers Camera acts, so qualify any account of the full iter.
+- Before reporting absence, check `sources`, coverage notices and the term’s published coverage. Follow each continuation through the last page. A partial first page pins its contributing sources for the rest of that search (and a one-chamber current-term check persists `partial_current_term_coverage`). Restart without its cursor to retry the missing source. The same holds for `itparl_get_bill`: on a Senate-indexed bill without a cursor, when Camera phase details or Camera votes could not be read, it falls back to Senate-indexed phases (when Camera details failed) and Senate votes with a `partial_source_coverage` notice for `camera`, so do not report Camera details or the bill’s votes as complete. `sources` lists only the chambers that contributed, and a bill with no Camera phase takes its votes from the Senate alone. A Camera fallback in a modern bill search covers Camera acts, so qualify any account of the full iter.
 - Resolve historical mandates using the returned `legislature`. For example, Camera person `camera:pr4189` has a deputy URI ending `dr4189_13` for Kingdom legislature `k13`. Use the published term key in related calls. Use a returned alternate member ID to link chambers and keep unresolved same-name people separate.
 - Align date windows with the event being researched. Bill search filters first-phase presentation, oversight search filters act presentation, debate search filters the sitting and vote search filters the roll-call date. Each range uses inclusive `YYYY-MM-DD` dates. Camera uses the debate start date when the sitting has no published date.
 
@@ -35,7 +35,7 @@ When reporting a vote split, distinguish the whole-vote tally from counts and gr
 
 ## Research oversight and debates
 
-Start with a member ID or bill phase key. For oversight acts, confirm the published type and look up the signatory through `itparl_search_questions`. Recipient or completion filters restrict a both-chamber search to Camera. In `itparl_search_debates`, title and sitting-key filters have the same effect. Run Senate searches separately with filters Senate supports when the task needs both chambers.
+Start with a member ID, bill phase key, or exact published oversight act `number`. For oversight acts, confirm the published type and look up the signatory or act `number` (preserving punctuation and leading zeroes) through `itparl_search_questions`. Recipient or completion filters restrict a both-chamber search to Camera. In `itparl_search_debates`, title and sitting-key filters have the same effect; `speaker_id` is not crosswalked, so match it to the searched chamber and do not pair a Senate `speaker_id` with `query` or `sitting_key`. Run Senate searches separately with filters Senate supports when the task needs both chambers.
 
 A Camera debate hit is a discussion. To attribute interventions to one deputy, pass their Camera `speaker_id` with `speakers: "matched"`. The default returns all identified speakers. A Senate debate hit is one intervention. For attribution, follow the speaker’s transcript link when available or consult the published sitting documents. Keep the units separate when counting hits.
 
