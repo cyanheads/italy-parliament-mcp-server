@@ -6,7 +6,7 @@ import {
   isoDate,
   type MemberId,
   matchBillKey,
-  parseMemberId,
+  matchMemberId,
   type UnreadBillLink,
   type VoteKey,
 } from './identifiers.js';
@@ -64,6 +64,7 @@ type VoteWithPosition = VoteRow & Partial<MemberPosition>;
 type HydratedVote = {
   row: VoteWithPosition;
   presiding?: MemberId;
+  unreadablePresiding?: string;
   sittingGap: boolean;
   unreadBills: UnreadBillLink[];
 };
@@ -165,6 +166,10 @@ function normalizeVote(
       ? sortedLinks.map((phaseKey) => ({ key: phaseKey, basis: linkBasis }))
       : undefined;
   const presidingUri = values.get(camera ? `${ocd}presiedutaDa` : `${osr}presidente`);
+  const parsedPresiding = presidingUri === undefined ? undefined : matchMemberId(presidingUri);
+  const presiding = parsedPresiding?.chamber === chamber ? parsedPresiding : undefined;
+  const unreadablePresiding =
+    presidingUri !== undefined && presiding === undefined ? presidingUri : undefined;
   const memberPosition =
     positions.length === 1 && positions[0] ? positionFromRow(chamber, positions[0]) : undefined;
   if (positions.length > 1) throw invalidVoteData(chamber);
@@ -188,7 +193,8 @@ function normalizeVote(
       ...(bills === undefined ? {} : { bills }),
       ...memberPosition,
     },
-    ...(presidingUri === undefined ? {} : { presiding: parseMemberId(presidingUri) }),
+    ...(presiding === undefined ? {} : { presiding }),
+    ...(unreadablePresiding === undefined ? {} : { unreadablePresiding }),
     sittingGap:
       sittingUrl !== undefined &&
       !sittingMetadata?.sittingType &&

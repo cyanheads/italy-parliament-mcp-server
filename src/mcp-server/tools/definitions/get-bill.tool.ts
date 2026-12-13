@@ -48,7 +48,11 @@ export const getBillTool = tool('itparl_get_bill', {
       throw ctx.fail('invalid_selector', 'Vote pagination requires include: ["all_votes"].');
     return getBill(
       input,
-      { all_votes, ...(limit !== undefined && { limit }), ...(cursor && { cursor }) },
+      {
+        all_votes,
+        ...(limit !== undefined && { limit }),
+        ...(cursor !== undefined && { cursor }),
+      },
       ctx.signal,
     );
   },

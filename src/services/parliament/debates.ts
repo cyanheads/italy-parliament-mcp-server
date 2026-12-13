@@ -3,6 +3,7 @@
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
 import { cameraPhaseNotLookedUp, lookupBill } from './bill-index.js';
+import { senateDdlPrefix } from './bill-query.js';
 import {
   compareDebates,
   type DebateAfter,
@@ -24,6 +25,7 @@ import { applyLimit, decodeCursor, encodeCursor, mergePages, type Notice } from 
 import { legislatures } from './reference-data.js';
 import { type Chamber, chamberSchema, sourcesFor, upstreamPartialReason } from './sparql-client.js';
 import { searchTerms } from './sparql-literal.js';
+import { partialCurrentTermNotice } from './votes.js';
 
 const toolName = 'itparl_search_debates';
 const pageState = z
@@ -31,6 +33,7 @@ const pageState = z
     legislature: legislatureSchema.optional(),
     cameraFallback: z.literal(true).optional(),
     cameraFallbackReason: upstreamPartialReason.optional(),
+    termSourceMissing: chamberSchema.optional(),
     active: z.array(chamberSchema).min(1).max(2),
     missing: z
       .array(
@@ -116,6 +119,20 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
       'Set speaker_id to a Camera deputy and select Camera or both to use matched speakers.',
       'speakers',
     );
+  if (speaker) {
+    if (input.chamber !== 'both' && speaker.chamber !== input.chamber)
+      throw invalid(
+        cameraOnly
+          ? 'speaker_id must match the searched chamber; use a Camera speaker_id, or omit query and sitting_key and set chamber to senato or both.'
+          : `speaker_id must match chamber ${input.chamber}; use a ${input.chamber === 'camera' ? 'Camera' : 'Senate'} speaker_id or set chamber to ${speaker.chamber} or both.`,
+        'speaker_id',
+      );
+    if (cameraOnly && speaker.chamber !== 'camera')
+      throw invalid(
+        'Senate speaker_id cannot be combined with Camera-only filters (query, sitting_key); use a Camera speaker_id or omit query and sitting_key to search Senate interventions.',
+        'speaker_id',
+      );
+  }
   const parsedBill = input.bill_key ? parseBillKey(input.bill_key) : undefined;
   const filters = {
     ...rawFilters,
@@ -126,6 +143,19 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
     ...(speakers !== 'all' && { speakers }),
   };
   const state = cursor ? decodeCursor(cursor, toolName, filters, pageState) : undefined;
+  const usesCurrentBillTerm =
+    parsedBill !== undefined &&
+    !parsedBill.uri?.startsWith(senateDdlPrefix) &&
+    parsedBill.legislature === undefined &&
+    input.legislature === undefined;
+  if (
+    state?.termSourceMissing !== undefined &&
+    (!usesCurrentBillTerm || typeof state.legislature !== 'number' || state.legislature < 13)
+  )
+    throw validationError('The cursor contains invalid current legislature coverage.', {
+      reason: 'invalid_cursor',
+      field: 'cursor',
+    });
   const lookupTerm = input.legislature ?? state?.legislature;
   const lookup = input.bill_key
     ? await lookupBill(
@@ -145,6 +175,10 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
   const bill = lookup?.identity ?? undefined;
   const term =
     bill?.legislature ?? parsedBill?.legislature ?? input.legislature ?? state?.legislature;
+  const termSourceMissing = state?.termSourceMissing ?? lookup?.termSourceMissing;
+  if (state?.termSourceMissing && term !== undefined) {
+    notices.push(partialCurrentTermNotice(term, state.termSourceMissing));
+  }
   if (lookup) notices.push(...lookup.notices);
   const chosen: Chamber[] = input.chamber === 'both' ? ['camera', 'senato'] : [input.chamber];
   const scoped = chosen.filter(
@@ -171,7 +205,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
       term === undefined || term === 'costituente' || (typeof term === 'number' && term !== 13)
     );
   });
-  if (scoped.length !== candidates.length || (speaker && !chosen.includes(speaker.chamber)))
+  if (scoped.length !== candidates.length)
     notices.push({
       code: 'debate_coverage',
       message:
@@ -296,6 +330,7 @@ export async function searchDebates(input: DebateInput, signal: AbortSignal) {
           legislature: term,
           ...(bill?.cameraFallback && { cameraFallback: true }),
           ...(bill?.cameraFallbackReason && { cameraFallbackReason: bill.cameraFallbackReason }),
+          ...(termSourceMissing && { termSourceMissing }),
           ...positions,
         })
       : null,

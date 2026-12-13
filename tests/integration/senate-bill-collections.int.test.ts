@@ -10,8 +10,10 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getBillTool } from '@/mcp-server/tools/definitions/get-bill.tool.js';
+import { encodeCursor, noticeSchema } from '@/services/parliament/pagination.js';
 import { hydrateSenateBills, type SenatePhase } from '@/services/parliament/senate-bills.js';
 import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
+import { findBillVotes } from '@/services/parliament/votes.js';
 import {
   camera,
   continuation,
@@ -864,6 +866,12 @@ function billWithCameraPhase(senateNumber: number, cameraNumber: number) {
 const sourceChambers = (result: Record<string, unknown>) =>
   (result.sources as { chamber: string }[]).map(({ chamber }) => chamber);
 
+const partialSourceNotices = (result: Record<string, unknown>) =>
+  noticeSchema
+    .array()
+    .parse(result.notices)
+    .filter(({ code }) => code === 'partial_source_coverage');
+
 const cameraOmitted = expect.objectContaining({
   code: 'partial_source_coverage',
   chamber: 'camera',
@@ -1287,5 +1295,535 @@ describe('itparl_get_bill read deadline', () => {
     expect(resultText(failed)).toContain('cancelled');
     expect(resultText(failed)).not.toContain('upstream_timeout');
     expect(deadlines.some(({ controller: deadline }) => deadline.signal.aborted)).toBe(false);
+  });
+});
+
+describe('itparl_get_bill during a full Camera outage (#53)', () => {
+  const cameraFailures = [
+    {
+      label: 'HTTP 503 with Retry-After',
+      reason: 'upstream_unavailable',
+      response: () =>
+        new Response('Servizio temporaneamente non disponibile', {
+          status: 503,
+          headers: { 'content-type': 'text/plain', 'retry-after': '3600' },
+        }),
+    },
+    {
+      label: 'HTTP 429',
+      reason: 'upstream_rate_limited',
+      response: () =>
+        new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'content-type': 'text/plain', 'retry-after': '60' },
+        }),
+    },
+    {
+      label: 'HTTP 502',
+      reason: 'upstream_timeout',
+      response: () => new Response(null, { status: 502 }),
+    },
+    {
+      label: 'HTTP 504',
+      reason: 'upstream_timeout',
+      response: () => new Response(null, { status: 504 }),
+    },
+    {
+      label: 'invalid JSON',
+      reason: 'upstream_invalid_response',
+      response: () =>
+        new Response('{not-json', {
+          status: 200,
+          headers: { 'content-type': 'application/sparql-results+json' },
+        }),
+    },
+    {
+      label: 'gateway Request Rejected',
+      reason: 'upstream_unavailable',
+      response: () =>
+        new Response(
+          '<html><head><title>Request Rejected</title></head><body>Blocked</body></html>',
+          {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          },
+        ),
+    },
+  ] as const;
+
+  it.each(
+    cameraFailures.flatMap((failure, index) => [
+      {
+        ...failure,
+        via: 'senate key',
+        senateNum: 7500 + index * 10,
+        cameraNum: 7501 + index * 10,
+        askCamera: false,
+      },
+      {
+        ...failure,
+        via: 'camera key',
+        senateNum: 7502 + index * 10,
+        cameraNum: 7503 + index * 10,
+        askCamera: true,
+      },
+    ]),
+  )(
+    'degrades cleanly to Senate-only phases and votes on $label via $via',
+    async ({ response, reason, senateNum, cameraNum, askCamera }) => {
+      const { bill, root } = billWithCameraPhase(senateNum, cameraNum);
+      const requests = installSenateFake(
+        bill,
+        {},
+        {
+          fail: (_query, chamber) => (chamber === 'camera' ? response() : undefined),
+          answer: senateFinalVotes(root, `S.${senateNum}`, 900 + (senateNum - 7500)),
+        },
+      );
+      const queryKey = askCamera ? `19:C.${cameraNum}` : `19:S.${senateNum}`;
+      const result = expectParity(
+        await runToolContract(getBillTool, { key: queryKey, include: ['all_votes'], limit: 1 }),
+      );
+      const cameraPhaseUri = ddl(60_000 + cameraNum);
+      expect(result).toMatchObject({
+        found: true,
+        iter_id: bill.iter,
+        phases: [
+          { key: `19:S.${senateNum}`, uri: root },
+          { key: `19:C.${cameraNum}`, uri: cameraPhaseUri },
+        ],
+        key_votes: [
+          { key: `senato:19-${900 + (senateNum - 7500)}-2` },
+          { key: `senato:19-${900 + (senateNum - 7500)}-1` },
+        ],
+        all_votes: {
+          items: [{ key: `senato:19-${900 + (senateNum - 7500)}-2` }],
+          limit_applied: 1,
+          next_cursor: expect.any(String),
+        },
+      });
+      expect(sourceChambers(result)).toEqual(['senato']);
+      const partialNotices = partialSourceNotices(result);
+      expect(partialNotices).toHaveLength(1);
+      expect(partialNotices[0]).toMatchObject({
+        code: 'partial_source_coverage',
+        chamber: 'camera',
+        reason,
+      });
+      expect(result.notices).not.toContainEqual(
+        expect.objectContaining({ code: 'camera_phase_unpublished' }),
+      );
+      // Exactly one Camera detail lookup attempted; zero wasted Camera vote requests.
+      const cameraRequests = requests.filter(({ chamber }) => chamber === 'camera');
+      expect(cameraRequests).toHaveLength(1);
+      expect(cameraRequests.some(({ query }) => isCameraVoteQuery(query, 'camera'))).toBe(false);
+    },
+  );
+
+  it('preserves camera_phase_not_looked_up beside degraded Camera phases without emitting camera_phase_unpublished', async () => {
+    const root = ddl(67200);
+    const requests = installSenateFake(
+      {
+        iter: `${senate}iterDdl/67200`,
+        term: 19,
+        phases: [
+          { key: 'S.7200', uri: root },
+          { key: 'C.7201', uri: ddl(67201) },
+          { key: 'C.7202-BIS/I', uri: ddl(67202) },
+        ],
+      },
+      {},
+      {
+        fail: (_query, chamber) =>
+          chamber === 'camera'
+            ? new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } })
+            : undefined,
+        answer: senateFinalVotes(root, 'S.7200', 960),
+      },
+    );
+    const result = expectParity(await runToolContract(getBillTool, { key: '19:S.7200' }));
+    expect(sourceChambers(result)).toEqual(['senato']);
+    expect(result.notices).toContainEqual(
+      expect.objectContaining({
+        code: 'camera_phase_not_looked_up',
+        message: expect.stringContaining('19:C.7202-bis/i'),
+      }),
+    );
+    expect(result.notices).not.toContainEqual(
+      expect.objectContaining({ code: 'camera_phase_unpublished' }),
+    );
+    const partial = partialSourceNotices(result);
+    expect(partial).toHaveLength(1);
+    expect(requests.filter(({ chamber }) => chamber === 'camera')).toHaveLength(1);
+  });
+
+  it('pins full Camera omission in all_votes continuations with zero Camera requests while down and after recovery', async () => {
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7250, 7251);
+    let cameraDown = true;
+    const requests = installSenateFake(
+      bill,
+      {},
+      {
+        cameraAct,
+        fail: (_query, chamber) =>
+          cameraDown && chamber === 'camera'
+            ? new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } })
+            : undefined,
+        answer: senateFinalVotes(root, 'S.7250', 965),
+      },
+    );
+    const args = { key, include: ['all_votes' as const], limit: 1 };
+    const first = expectParity(await runToolContract(getBillTool, args));
+    expect(sourceChambers(first)).toEqual(['senato']);
+    const firstPartial = partialSourceNotices(first);
+    expect(firstPartial).toHaveLength(1);
+    expect(first.notices).not.toContainEqual(
+      expect.objectContaining({ code: 'camera_phase_unpublished' }),
+    );
+    const cameraCountAfterPage1 = requests.filter(({ chamber }) => chamber === 'camera').length;
+    expect(cameraCountAfterPage1).toBe(1);
+
+    // Page 2 while Camera is STILL down: zero Camera requests.
+    const secondWhileDown = expectParity(
+      await runToolContract(getBillTool, { ...args, cursor: continuation(first) }),
+    );
+    expect(secondWhileDown).toMatchObject({
+      next_cursor: null,
+      phases: [{ key: '19:S.7250' }, { key: '19:C.7251', uri: ddl(67251) }],
+      key_votes: [{ key: 'senato:19-965-2' }, { key: 'senato:19-965-1' }],
+      all_votes: { items: [{ key: 'senato:19-965-1' }], next_cursor: null },
+    });
+    expect(sourceChambers(secondWhileDown)).toEqual(['senato']);
+    expect(secondWhileDown.notices).toContainEqual(firstPartial[0]);
+    expect(secondWhileDown.notices).not.toContainEqual(
+      expect.objectContaining({ code: 'camera_phase_unpublished' }),
+    );
+    expect(requests.filter(({ chamber }) => chamber === 'camera')).toHaveLength(
+      cameraCountAfterPage1,
+    );
+
+    // Page 2 AFTER Camera recovers: STILL zero Camera requests and Senate-only coverage.
+    cameraDown = false;
+    const secondAfterRecovery = expectParity(
+      await runToolContract(getBillTool, { ...args, cursor: continuation(first) }),
+    );
+    expect(sourceChambers(secondAfterRecovery)).toEqual(['senato']);
+    expect(secondAfterRecovery.notices).toContainEqual(firstPartial[0]);
+    expect(secondAfterRecovery.notices).not.toContainEqual(
+      expect.objectContaining({ code: 'camera_phase_unpublished' }),
+    );
+    expect(requests.filter(({ chamber }) => chamber === 'camera')).toHaveLength(
+      cameraCountAfterPage1,
+    );
+
+    // Tampered cursor: cameraDetailsOmitted without coverage must be rejected with zero requests.
+    const rawEnvelope = JSON.parse(Buffer.from(continuation(first), 'base64url').toString('utf8'));
+    delete rawEnvelope.after.coverage;
+    const tamperedRequestsBefore = requests.length;
+    const tampered = await runToolContract(getBillTool, {
+      ...args,
+      cursor: Buffer.from(JSON.stringify(rawEnvelope)).toString('base64url'),
+    });
+    expect(tampered).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+    });
+    const senateOnlyForged = await runToolContract(getBillTool, {
+      key: '19:S.7250',
+      include: ['all_votes'],
+      cursor: encodeCursor(
+        'itparl_get_bill',
+        { term: 19, phases: ['19:S.7250'], include: 'all_votes' },
+        {
+          key: 'senato:19-965-2',
+          date: '2025-03-05',
+          coverage: {
+            code: 'partial_source_coverage',
+            chamber: 'camera',
+            reason: 'upstream_unavailable',
+          },
+          cameraDetailsOmitted: true,
+        },
+      ),
+    });
+    expect(senateOnlyForged).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+    });
+    expect(requests).toHaveLength(tamperedRequestsBefore);
+
+    // Cursor-free restart after recovery restores full Camera + Senate coverage.
+    const restarted = expectParity(await runToolContract(getBillTool, args));
+    expect(sourceChambers(restarted)).toEqual(['camera', 'senato']);
+    expect(restarted).toMatchObject({
+      phases: [{ key: '19:S.7250' }, { key: '19:C.7251', uri: cameraAct }],
+    });
+    expect(restarted.notices).not.toContainEqual(
+      expect.objectContaining({ code: 'partial_source_coverage' }),
+    );
+  });
+
+  it('keeps votes Senate-only when Camera details fail even if Camera votes are already cached', async () => {
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7300, 7301);
+    const cameraVote = `${camera}votazione.rdf/vs19_930_001`;
+    const senateVotes = senateFinalVotes(root, 'S.7300', 970);
+    // Warm the Camera vote cache first while Camera answers votes.
+    installSenateFake(
+      bill,
+      {},
+      {
+        cameraAct,
+        answer: (query, chamber) => {
+          if (chamber === 'camera' && query.includes('AS ?orderDate'))
+            return [{ v: uri(cameraVote), orderDate: literal('20250306') }];
+          if (chamber === 'camera' && query.includes('?property') && query.includes(cameraVote))
+            return [
+              { v: uri(cameraVote), property: uri(`${dc}date`), value: literal('20250306') },
+              {
+                v: uri(cameraVote),
+                property: uri(`${camera}votazioneFinale`),
+                value: literal('1'),
+              },
+            ];
+          return senateVotes(query, chamber);
+        },
+      },
+    );
+    const warmed = await findBillVotes(
+      { legislature: 19, phases: [{ key: '19:S.7300' }, { key: '19:C.7301' }] },
+      { all_votes: true, limit: 5 },
+      new AbortController().signal,
+    );
+    expect(warmed.key_votes.some(({ key: voteKey }) => voteKey === 'camera:vs19_930_001')).toBe(
+      true,
+    );
+
+    // Now Camera fails all requests (details fail), while its votes remain in the shared cache.
+    const requests = installSenateFake(
+      bill,
+      {},
+      {
+        fail: (_query, chamber) =>
+          chamber === 'camera'
+            ? new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } })
+            : undefined,
+        answer: senateVotes,
+      },
+    );
+    const result = expectParity(
+      await runToolContract(getBillTool, { key, include: ['all_votes'], limit: 5 }),
+    );
+    expect(sourceChambers(result)).toEqual(['senato']);
+    expect(result).toMatchObject({
+      key_votes: [{ key: 'senato:19-970-2' }, { key: 'senato:19-970-1' }],
+      all_votes: {
+        items: [{ key: 'senato:19-970-2' }, { key: 'senato:19-970-1' }],
+        next_cursor: null,
+      },
+    });
+    expect(result.key_votes).toHaveLength(2);
+    expect(requests.filter(({ chamber }) => chamber === 'camera')).toHaveLength(1);
+  });
+
+  it('aborts sibling Camera hydration queries and degrades cleanly when hydrateCameraBills fails mid-hydration', async () => {
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7350, 7351);
+    let abortedSiblings = 0;
+    const requests = installSenateFake(
+      bill,
+      {},
+      {
+        cameraAct,
+        fail: (query, chamber) =>
+          chamber === 'camera' && query.includes('SELECT DISTINCT ?root ?link')
+            ? new Response('Rate limited', { status: 429, headers: { 'retry-after': '30' } })
+            : undefined,
+        stall: (query, chamber) => {
+          if (chamber === 'camera' && query.includes('SELECT DISTINCT ?root ?role ?member')) {
+            abortedSiblings += 1;
+            return true;
+          }
+          return false;
+        },
+        answer: senateFinalVotes(root, 'S.7350', 975),
+      },
+    );
+    const result = expectParity(await runToolContract(getBillTool, { key }));
+    expect(sourceChambers(result)).toEqual(['senato']);
+    expect(result.notices).toContainEqual(
+      expect.objectContaining({
+        code: 'partial_source_coverage',
+        chamber: 'camera',
+        reason: 'upstream_rate_limited',
+      }),
+    );
+    expect(result.notices).not.toContainEqual(
+      expect.objectContaining({ code: 'camera_phase_unpublished' }),
+    );
+    expect(requests.some(({ query, chamber }) => isCameraVoteQuery(query, chamber))).toBe(false);
+    expect(abortedSiblings).toBeGreaterThanOrEqual(1);
+  });
+
+  it('fails full-coverage and vote-only continuations if Camera details fail on page 2', async () => {
+    const { bill: billFull, root: rootFull, key: keyFull } = billWithCameraPhase(7370, 7371);
+    installSenateFake(
+      billFull,
+      {},
+      {
+        fail: (_query, chamber) =>
+          chamber === 'camera'
+            ? new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } })
+            : undefined,
+        answer: senateFinalVotes(rootFull, 'S.7370', 977),
+      },
+    );
+    const fullCoverageCursor = encodeCursor(
+      'itparl_get_bill',
+      { term: 19, phases: ['19:S.7370', '19:C.7371'], include: 'all_votes' },
+      { key: 'senato:19-977-2', date: '2025-03-05' },
+    );
+    const failedFull = await runToolContract(getBillTool, {
+      key: keyFull,
+      include: ['all_votes'],
+      limit: 1,
+      cursor: fullCoverageCursor,
+    });
+    expect(failedFull).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { data: { reason: 'upstream_unavailable', chamber: 'camera' } },
+      },
+    });
+
+    const {
+      bill: billVoteOnly,
+      root: rootVoteOnly,
+      key: keyVoteOnly,
+    } = billWithCameraPhase(7372, 7373);
+    installSenateFake(
+      billVoteOnly,
+      {},
+      {
+        fail: (_query, chamber) =>
+          chamber === 'camera'
+            ? new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } })
+            : undefined,
+        answer: senateFinalVotes(rootVoteOnly, 'S.7372', 978),
+      },
+    );
+    const voteOnlyCursor = encodeCursor(
+      'itparl_get_bill',
+      { term: 19, phases: ['19:S.7372', '19:C.7373'], include: 'all_votes' },
+      {
+        key: 'senato:19-978-2',
+        date: '2025-03-05',
+        coverage: {
+          code: 'partial_source_coverage',
+          chamber: 'camera',
+          reason: 'upstream_unavailable',
+        },
+      },
+    );
+    const failedVoteOnly = await runToolContract(getBillTool, {
+      key: keyVoteOnly,
+      include: ['all_votes'],
+      limit: 1,
+      cursor: voteOnlyCursor,
+    });
+    expect(failedVoteOnly).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { data: { reason: 'upstream_unavailable', chamber: 'camera' } },
+      },
+    });
+  });
+
+  it('still fails pre-13 Camera keys, Camera-only bills, caller cancellation, and Camera template_error', async () => {
+    // Pre-13 Camera key.
+    installSenateFake(
+      { iter: `${senate}iterDdl/67400`, term: 19, phases: [] },
+      {},
+      {
+        fail: (_query, chamber) =>
+          chamber === 'camera'
+            ? new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } })
+            : undefined,
+      },
+    );
+    expect(await runToolContract(getBillTool, { key: '12:C.7400' })).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { data: { reason: 'upstream_unavailable', chamber: 'camera' } },
+      },
+    });
+
+    // Camera-only modern bill (!iter_id) whose hydration fails on Camera.
+    installSenateFake(
+      { iter: `${senate}iterDdl/67401`, term: 19, phases: [] },
+      {},
+      {
+        cameraAct: `${camera}attocamera.rdf/ac19_7401`,
+        answer: (query, chamber) =>
+          chamber === 'senato' && query.includes('SELECT DISTINCT ?root ?term') ? [] : undefined,
+        fail: (query, chamber) =>
+          chamber === 'camera' && !query.includes('SELECT DISTINCT ?root ?title')
+            ? new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } })
+            : undefined,
+      },
+    );
+    expect(await runToolContract(getBillTool, { key: '19:C.7401' })).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { data: { reason: 'upstream_unavailable', chamber: 'camera' } },
+      },
+    });
+
+    // Camera template_error on readCameraBills for a Senate-indexed bill.
+    const { bill: tplBill, root: tplRoot, key: tplKey } = billWithCameraPhase(7402, 7403);
+    installSenateFake(
+      tplBill,
+      {},
+      {
+        fail: (_query, chamber) =>
+          chamber === 'camera'
+            ? new Response('Virtuoso 37000 Error SP030: SPARQL compiler, line 1: syntax error', {
+                status: 400,
+                headers: { 'content-type': 'text/plain' },
+              })
+            : undefined,
+        answer: senateFinalVotes(tplRoot, 'S.7402', 980),
+      },
+    );
+    expect(await runToolContract(getBillTool, { key: tplKey })).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'template_error', chamber: 'camera' } } },
+    });
+
+    // Caller cancellation during readCameraBills on a Senate-indexed bill.
+    const { bill: cancelBill, root: cancelRoot, key: cancelKey } = billWithCameraPhase(7404, 7405);
+    const controller = new AbortController();
+    const stalled = Promise.withResolvers<void>();
+    installSenateFake(
+      cancelBill,
+      {},
+      {
+        answer: senateFinalVotes(cancelRoot, 'S.7404', 981),
+        stall: (query, chamber) => {
+          const isDetail = chamber === 'camera' && query.includes('SELECT DISTINCT ?root ?title');
+          if (isDetail) stalled.resolve();
+          return isDetail;
+        },
+      },
+    );
+    const pending = runToolContract(
+      getBillTool,
+      { key: cancelKey },
+      { context: { signal: controller.signal } },
+    );
+    await stalled.promise;
+    controller.abort();
+    const cancelled = await pending;
+    expect(cancelled).toMatchObject({ isError: true });
+    expect(resultText(cancelled)).toContain('cancelled');
+    expect(resultText(cancelled)).not.toContain('partial_source_coverage');
   });
 });

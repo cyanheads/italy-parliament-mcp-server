@@ -10,6 +10,7 @@ import {
   cameraLegislatureUri,
   isoDate,
   type MemberId,
+  matchVoteKey,
   parseVoteKey,
   type VoteKey,
 } from './identifiers.js';
@@ -363,9 +364,9 @@ function buildVoteRootsQuery(
 function parseVoteRoots(chamber: Chamber, term: number, rows: Binding[]): VoteRoot[] {
   return rows.map((row) => {
     if (!row.v?.value || row.orderDate?.value === undefined) throw invalidVoteData(chamber);
-    const vote = parseVoteKey(row.v.value);
+    const vote = matchVoteKey(row.v.value);
     const date = row.orderDate.value ? isoDate(row.orderDate.value) : '';
-    if (vote.chamber !== chamber || vote.legislature !== term || date === undefined)
+    if (!vote || vote.chamber !== chamber || vote.legislature !== term || date === undefined)
       throw invalidVoteData(chamber);
     return { key: vote.key, date };
   });

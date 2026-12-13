@@ -4,8 +4,8 @@ import { ifBound } from './camera-sparql.js';
 import {
   cameraDeputyPrefix,
   type MemberId,
+  matchMemberId,
   organizationName,
-  parseMemberId,
   type VoteKey,
 } from './identifiers.js';
 import type { Notice } from './pagination.js';
@@ -150,7 +150,9 @@ export async function readVoteRoster(
     const uri = entry.member?.value;
     const position = positionFromRow(vote.chamber, entry);
     if (!uri || !position) throw invalidVoteData(vote.chamber);
-    const { key: member_id } = parseMemberId(uri);
+    const member = matchMemberId(uri);
+    if (!member || member.chamber !== vote.chamber) throw invalidVoteData(vote.chamber);
+    const { key: member_id } = member;
     directionWithheld ||= position.position === 'voted_direction_withheld';
     if (typeof selector === 'object') {
       if ('member_id' in selector && member_id !== selector.member_id) continue;

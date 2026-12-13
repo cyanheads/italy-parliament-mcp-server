@@ -4,12 +4,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getMemberTool } from '@/mcp-server/tools/definitions/get-member.tool.js';
 import { searchMembersTool } from '@/mcp-server/tools/definitions/search-members.tool.js';
 import { governmentRole } from '@/services/parliament/member-profile.js';
+import { encodeCursor } from '@/services/parliament/pagination.js';
 import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
 import {
   camera,
   continuation,
   expectParity,
   installSparqlFixture,
+  isCurrentTermDiscovery,
   literal,
   resultText,
   senate,
@@ -1518,4 +1520,451 @@ it('caps Senate multi-word member queries within the GET URL budget and enforces
   for (const { query } of requests) {
     expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
   }
+});
+
+it('emits and persists partial_current_term_coverage on member searches and rejects tampered cursors (#55)', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2027-02-01T12:00:00Z'));
+  const senA = `${senate}senatore/37701`;
+  const senB = `${senate}senatore/37702`;
+  const partialTermNotice = expect.objectContaining({
+    code: 'partial_current_term_coverage',
+    message: expect.stringMatching(/Current legislature 19.*Senate.*Camera/u),
+    reference_topic: 'legislatures',
+  });
+
+  // 1. Empty default search emits partial_current_term_coverage when Camera fails discovery.
+  installSparqlFixture((query, chamber) => {
+    if (isCurrentTermDiscovery(query)) {
+      return chamber === 'camera'
+        ? new Response(null, { status: 503, headers: { 'retry-after': '3600' } })
+        : [{ term: literal('19') }];
+    }
+    return [];
+  });
+  const empty = expectParity(await runToolContract(searchMembersTool, { limit: 1 }));
+  expect(empty).toMatchObject({
+    items: [],
+    legislature_applied: 19,
+    notices: expect.arrayContaining([
+      partialTermNotice,
+      expect.objectContaining({ code: 'no_matches' }),
+    ]),
+  });
+
+  // 2. Paginated default search and { legislature: 19, current: true } emit and persist the notice,
+  //    while { legislature: 19, current: false } and { legislature: 19 } do not.
+  vi.setSystemTime(new Date('2027-02-03T12:00:00Z'));
+  let cameraDown = true;
+  const rows = [
+    { uri: senA, last: 'bianchi', first: 'ada', given: 'Ada', surname: 'Bianchi' },
+    { uri: senB, last: 'verdi', first: 'bruno', given: 'Bruno', surname: 'Verdi' },
+  ];
+  const requests = installSparqlFixture((query, chamber) => {
+    if (isCurrentTermDiscovery(query)) {
+      if (chamber === 'camera' && cameraDown)
+        return new Response(null, { status: 503, headers: { 'retry-after': '3600' } });
+      return [{ term: chamber === 'senato' ? literal('19') : term(18) }];
+    }
+    if (chamber === 'camera') return [];
+    if (query.includes('SELECT ?p ?l ?f ?u')) {
+      const slice = query.includes(`?u>"${senA}"`) ? rows.slice(1) : rows;
+      return slice.map((r) => ({
+        p: uri(r.uri),
+        l: literal(r.last),
+        f: literal(r.first),
+        u: literal(r.uri),
+      }));
+    }
+    if (query.includes('SELECT DISTINCT ?person ?mandate ?target')) return [];
+    const selected = rows.filter((r) => query.includes(`<${r.uri}>`));
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return selected.map((r) => ({
+        person: uri(r.uri),
+        given: literal(r.given),
+        surname: literal(r.surname),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return selected.map((r) => ({
+        person: uri(r.uri),
+        mandate: uri(`${senate}mandato/S_19_${r.uri.split('/').at(-1)}_1`),
+        term: literal('19'),
+        start: literal('2022-10-13'),
+      }));
+    if (query.includes('SELECT DISTINCT ?person ?org')) return [];
+    return [];
+  });
+
+  const defaultPage1 = expectParity(await runToolContract(searchMembersTool, { limit: 1 }));
+  expect(defaultPage1).toMatchObject({
+    items: [{ member_id: 'senato:37701' }],
+    legislature_applied: 19,
+    notices: [partialTermNotice],
+  });
+
+  const explicitCurrentPage1 = expectParity(
+    await runToolContract(searchMembersTool, { legislature: 19, current: true, limit: 1 }),
+  );
+  expect(explicitCurrentPage1).toMatchObject({
+    items: [{ member_id: 'senato:37701' }],
+    legislature_applied: 19,
+    notices: [partialTermNotice],
+  });
+
+  const explicitNotCurrent = expectParity(
+    await runToolContract(searchMembersTool, { legislature: 19, current: false, limit: 1 }),
+  );
+  expect(explicitNotCurrent.notices).not.toContainEqual(partialTermNotice);
+
+  const explicitOmittedCurrent = expectParity(
+    await runToolContract(searchMembersTool, { legislature: 19, limit: 1 }),
+  );
+  expect(explicitOmittedCurrent.notices).not.toContainEqual(partialTermNotice);
+
+  // Camera recovers with disagreeing term 18: continuations retain the notice with 0 discovery calls.
+  cameraDown = false;
+  requests.length = 0;
+  const defaultPage2 = expectParity(
+    await runToolContract(searchMembersTool, { limit: 1, cursor: continuation(defaultPage1) }),
+  );
+  expect(defaultPage2).toMatchObject({
+    items: [{ member_id: 'senato:37702' }],
+    next_cursor: null,
+    legislature_applied: 19,
+    notices: [partialTermNotice],
+  });
+  const explicitCurrentPage2 = expectParity(
+    await runToolContract(searchMembersTool, {
+      legislature: 19,
+      current: true,
+      limit: 1,
+      cursor: continuation(explicitCurrentPage1),
+    }),
+  );
+  expect(explicitCurrentPage2).toMatchObject({
+    items: [{ member_id: 'senato:37702' }],
+    next_cursor: null,
+    legislature_applied: 19,
+    notices: [partialTermNotice],
+  });
+  expect(requests.some(({ query }) => isCurrentTermDiscovery(query))).toBe(false);
+
+  // 3. Tampered cursors carrying termSourceMissing are rejected with invalid_cursor and 0 upstream requests.
+  requests.length = 0;
+  const tamperedCases = [
+    {
+      input: { legislature: 19, current: false, limit: 1 },
+      filters: {
+        query: [],
+        chamber: 'both',
+        legislature: 19,
+        group_id: undefined,
+        current: false,
+        active: false,
+      },
+      after: {
+        term: 19,
+        currentTerm: 19,
+        today: '2027-02-03',
+        senato: ['bianchi', 'ada', 'senato:37701'],
+        termSourceMissing: 'camera',
+      },
+    },
+    {
+      input: { legislature: 19, limit: 1 },
+      filters: {
+        query: [],
+        chamber: 'both',
+        legislature: 19,
+        group_id: undefined,
+        current: undefined,
+        active: false,
+      },
+      after: {
+        term: 19,
+        currentTerm: 19,
+        today: '2027-02-03',
+        senato: ['bianchi', 'ada', 'senato:37701'],
+        termSourceMissing: 'camera',
+      },
+    },
+    {
+      input: { chamber: 'senato' as const, limit: 1 },
+      filters: {
+        query: [],
+        chamber: 'senato',
+        legislature: undefined,
+        group_id: undefined,
+        current: undefined,
+        active: true,
+      },
+      after: {
+        term: 19,
+        currentTerm: 19,
+        today: '2027-02-03',
+        senato: ['bianchi', 'ada', 'senato:37701'],
+        termSourceMissing: 'camera',
+      },
+    },
+    {
+      input: { chamber: 'both' as const, group_id: 'senato:33', limit: 1 },
+      filters: {
+        query: [],
+        chamber: 'both',
+        legislature: undefined,
+        group_id: 'senato:33',
+        current: undefined,
+        active: false,
+      },
+      after: {
+        currentTerm: 19,
+        today: '2027-02-03',
+        senato: ['bianchi', 'ada', 'senato:37701'],
+        termSourceMissing: 'camera',
+      },
+    },
+    {
+      input: { limit: 1 },
+      filters: {
+        query: [],
+        chamber: 'both',
+        legislature: undefined,
+        group_id: undefined,
+        current: undefined,
+        active: true,
+      },
+      after: {
+        term: 12,
+        currentTerm: 12,
+        today: '2027-02-03',
+        senato: ['bianchi', 'ada', 'senato:37701'],
+        termSourceMissing: 'camera',
+      },
+    },
+  ];
+  for (const { input, filters, after } of tamperedCases) {
+    const cursor = encodeCursor('itparl_search_members', filters, after);
+    const rejected = await runToolContract(searchMembersTool, { ...input, cursor });
+    expect(rejected).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+    });
+  }
+  expect(requests).toHaveLength(0);
+
+  // 4. Pre-existing cursor without termSourceMissing remains valid.
+  const legacyCursor = encodeCursor(
+    'itparl_search_members',
+    {
+      query: [],
+      chamber: 'both',
+      legislature: undefined,
+      group_id: undefined,
+      current: undefined,
+      active: true,
+    },
+    {
+      term: 19,
+      currentTerm: 19,
+      today: '2027-02-03',
+      senato: ['bianchi', 'ada', 'senato:37701'],
+    },
+  );
+  const legacyPage = expectParity(
+    await runToolContract(searchMembersTool, { limit: 1, cursor: legacyCursor }),
+  );
+  expect(legacyPage).toMatchObject({
+    items: [{ member_id: 'senato:37702' }],
+    notices: [],
+  });
+});
+
+it('classifies unrecognized upstream member URIs as upstream_invalid_response and degrades two-chamber searches', async () => {
+  const validDeputy = `${camera}persona.rdf/p37751`;
+  const validSenator = `${senate}senatore/37752`;
+
+  // 1. Malformed Senate ?p URI: single-chamber fails upstream_invalid_response; two-chamber degrades to Camera.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2027-02-05T12:00:00Z'));
+  installSparqlFixture((query, chamber) => {
+    if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
+    if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+    if (chamber === 'senato') {
+      if (query.includes('SELECT ?p ?l ?f ?u'))
+        return [
+          {
+            p: uri(`${senate}senatore/not-a-number`),
+            l: literal('malformatosenato'),
+            f: literal('ada'),
+            u: literal(`${senate}senatore/not-a-number`),
+          },
+        ];
+      return [];
+    }
+    if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri'))
+      return [
+        {
+          person: uri(validDeputy),
+          last: literal('malformatosenato'),
+          first: literal('ada'),
+          uri: literal(validDeputy),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return [
+        { person: uri(validDeputy), given: literal('Ada'), surname: literal('Malformatosenato') },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return [
+        {
+          person: uri(validDeputy),
+          mandate: uri(`${camera}mandatoCamera.rdf/m37751_19`),
+          term: term(19),
+        },
+      ];
+    return [];
+  });
+
+  const singleSenate = await runToolContract(searchMembersTool, {
+    chamber: 'senato',
+    legislature: 19,
+    query: 'malformatosenato',
+  });
+  expect(singleSenate).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: { data: { chamber: 'senato', reason: 'upstream_invalid_response' } },
+    },
+  });
+  expect(resultText(singleSenate)).toContain('invalid member record');
+
+  const bothSenateBad = expectParity(
+    await runToolContract(searchMembersTool, {
+      chamber: 'both',
+      legislature: 19,
+      query: 'malformatosenato',
+    }),
+  );
+  expect(bothSenateBad).toMatchObject({
+    items: [{ member_id: 'camera:37751' }],
+    sources: [{ chamber: 'camera' }],
+    notices: [
+      expect.objectContaining({
+        code: 'partial_source_coverage',
+        chamber: 'senato',
+        reason: 'upstream_invalid_response',
+      }),
+    ],
+  });
+
+  // 2. Malformed Camera ?person URI: single-chamber fails upstream_invalid_response; two-chamber degrades to Senate.
+  installSparqlFixture((query, chamber) => {
+    if (query.includes('ORDER BY DESC(?start) LIMIT 1')) return [{ term: term(19) }];
+    if (query.includes('SELECT (MAX(?leg) AS ?term)')) return [{ term: literal('19') }];
+    if (chamber === 'camera') {
+      if (query.includes('SELECT DISTINCT ?person ?last ?first ?uri'))
+        return [
+          {
+            person: uri(`${camera}persona.rdf/invalid-id`),
+            last: literal('malformatocamera'),
+            first: literal('carlo'),
+            uri: literal(`${camera}persona.rdf/invalid-id`),
+          },
+        ];
+      return [];
+    }
+    if (query.includes('SELECT ?p ?l ?f ?u'))
+      return [
+        {
+          p: uri(validSenator),
+          l: literal('malformatocamera'),
+          f: literal('carlo'),
+          u: literal(validSenator),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?given'))
+      return [
+        {
+          person: uri(validSenator),
+          given: literal('Carlo'),
+          surname: literal('Malformatocamera'),
+        },
+      ];
+    if (query.includes('SELECT DISTINCT ?person ?mandate'))
+      return [
+        {
+          person: uri(validSenator),
+          mandate: uri(`${senate}mandato/S_19_37752_1`),
+          term: literal('19'),
+        },
+      ];
+    return [];
+  });
+
+  const singleCamera = await runToolContract(searchMembersTool, {
+    chamber: 'camera',
+    legislature: 19,
+    query: 'malformatocamera',
+  });
+  expect(singleCamera).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: { data: { chamber: 'camera', reason: 'upstream_invalid_response' } },
+    },
+  });
+  expect(resultText(singleCamera)).toContain('invalid member record');
+
+  const bothCameraBad = expectParity(
+    await runToolContract(searchMembersTool, {
+      chamber: 'both',
+      legislature: 19,
+      query: 'malformatocamera',
+    }),
+  );
+  expect(bothCameraBad).toMatchObject({
+    items: [{ member_id: 'senato:37752' }],
+    sources: [{ chamber: 'senato' }],
+    notices: [
+      expect.objectContaining({
+        code: 'partial_source_coverage',
+        chamber: 'camera',
+        reason: 'upstream_invalid_response',
+      }),
+    ],
+  });
+});
+
+it('ignores unreadable upstream senator URIs during reverse crosswalk instead of failing with invalid_selector', async () => {
+  const deputyUri = `${camera}persona.rdf/p37790`;
+  const deputyMandate = `${camera}deputato.rdf/d37790_19`;
+  installSparqlFixture((query, chamber) => {
+    if (chamber === 'camera') {
+      if (query.includes('?given ?surname'))
+        return [{ person: uri(deputyUri), given: literal('Luca'), surname: literal('Crosswalk') }];
+      if (query.includes('?deputy ?term'))
+        return [
+          {
+            deputy: uri(deputyMandate),
+            term: uri(`${camera}legislatura.rdf/repubblica_19`),
+          },
+        ];
+      return [];
+    }
+    if (query.includes('owl:sameAs ?target'))
+      return [
+        {
+          person: uri(`${senate}senatore/not-a-number`),
+          target: uri(deputyMandate),
+        },
+      ];
+    return [];
+  });
+
+  const profile = expectParity(await runToolContract(getMemberTool, { member_id: 'camera:37790' }));
+  expect(profile).toMatchObject({
+    found: true,
+    member_id: 'camera:37790',
+    name: 'Luca Crosswalk',
+  });
+  expect(profile.alternate_member_id).toBeUndefined();
 });

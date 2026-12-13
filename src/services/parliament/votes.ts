@@ -1,5 +1,6 @@
 /** @fileoverview Search, look up and count electronic votes across Italy's Parliament. */
 
+import { Buffer } from 'node:buffer';
 import { McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { z } from 'zod';
 import { partialCoverageSchema, readChambers } from './federation.js';
@@ -7,6 +8,8 @@ import {
   type Legislature,
   legislatureSchema,
   type MemberId,
+  matchBillKey,
+  matchVoteKey,
   parseBillKey,
   parseMemberId,
   parseVoteKey,
@@ -21,7 +24,6 @@ import {
   mergePages,
   type Notice,
   noticeSchema,
-  peekCursor,
 } from './pagination.js';
 import { currentLegislature } from './reference.js';
 import { legislatures } from './reference-data.js';
@@ -92,6 +94,17 @@ function invalid(field: string, message: string) {
     reason: field === 'cursor' ? 'invalid_cursor' : 'invalid_selector',
     field,
   });
+}
+
+/** Report a current-legislature check completed by only one chamber. */
+export function partialCurrentTermNotice(term: Legislature, missing: Chamber): Notice {
+  const foundSource = missing === 'senato' ? 'the Camera' : 'the Senate';
+  const missingSource = missing === 'senato' ? 'The Senate' : 'The Camera';
+  return {
+    code: 'partial_current_term_coverage',
+    message: `Current legislature ${term} was determined from ${foundSource} only. ${missingSource} could not confirm the current legislature. Restart without a cursor to check both sources, or supply an explicit legislature.`,
+    reference_topic: 'legislatures',
+  };
 }
 
 function parsePhase(key: string): BillPhase & { legislature: Legislature } {
@@ -326,13 +339,7 @@ export async function searchVotes(
       );
   }
   if (termSourceMissing) {
-    const foundSource = termSourceMissing === 'senato' ? 'the Camera' : 'the Senate';
-    const missingSource = termSourceMissing === 'senato' ? 'The Senate' : 'The Camera';
-    notices.push({
-      code: 'partial_current_term_coverage',
-      message: `Current legislature ${term} was determined from ${foundSource} only. ${missingSource} could not confirm the current legislature. Restart without a cursor to check both sources, or supply an explicit legislature.`,
-      reference_topic: 'legislatures',
-    });
+    notices.push(partialCurrentTermNotice(term, termSourceMissing));
   }
   if (typeof term !== 'number' || term < 13) {
     return {
@@ -464,6 +471,12 @@ export async function getVote(
       code: 'sitting_publication_gap',
       message: 'The vote points to a sitting record that is not yet published.',
     });
+  if (record.unreadablePresiding !== undefined)
+    notices.push({
+      code: 'unreadable_presiding_link',
+      message: `Published presiding-member link "${record.unreadablePresiding}" on ${vote.key} is not a readable ${vote.chamber} member identifier and is omitted.`,
+      reference_topic: 'identifiers',
+    });
   notices.push(...unreadBillLinkNotices(record.unreadBills));
   return {
     found: true,
@@ -499,7 +512,13 @@ export async function countMemberVotes(
   );
 }
 
-type BillVoteSelection = { all_votes?: boolean; limit?: number; cursor?: string };
+type BillVoteSelection = {
+  all_votes?: boolean;
+  limit?: number;
+  cursor?: string;
+  cameraDetailsOmitted?: PartialCoverage;
+  termSourceMissing?: Chamber;
+};
 type BillVotes = {
   key_votes: VoteRow[];
   all_votes?: { items: VoteRow[]; limit_applied: number; next_cursor: string | null };
@@ -507,7 +526,7 @@ type BillVotes = {
   /** Chambers whose votes were read, in chamber order. */
   covered: Chamber[];
 };
-type PartialCoverage = z.infer<typeof partialCoverageSchema>;
+export type PartialCoverage = z.infer<typeof partialCoverageSchema>;
 
 /** Report the Camera votes a cursor-free read left out, on that page and every continuation. */
 function cameraVotesOmitted({ reason }: PartialCoverage): Notice {
@@ -520,8 +539,19 @@ function cameraVotesOmitted({ reason }: PartialCoverage): Notice {
   };
 }
 
-/** The upstream reason a Camera vote read failed for, when its votes may be left out. */
-function cameraFailureReason(error: unknown, signal: AbortSignal) {
+/** Report a bill read that left out both Camera phase details and Camera votes. */
+function cameraBillOmitted({ reason }: PartialCoverage): Notice {
+  return {
+    code: 'partial_source_coverage',
+    chamber: 'camera',
+    reason,
+    message:
+      'The Camera source could not complete the bill request. Only Senate index records and votes are covered. Restart without a cursor to retry both chambers.',
+  };
+}
+
+/** The upstream reason a Camera read failed for, when Camera may be left out. */
+export function cameraFailureReason(error: unknown, signal: AbortSignal) {
   return error instanceof McpError && error.data?.chamber === 'camera'
     ? partialFailureReason(error, signal)
     : undefined;
@@ -547,16 +577,9 @@ export async function findBillVotes(
   const phases = identity.phases.map(({ key }) => parsePhase(key));
   const cursorFilter = { term, phases: phases.map(({ key }) => key), include: 'all_votes' };
   const { cameraFallback, cameraFallbackReason } = identity;
-  const after = options.cursor
-    ? decodeCursor(
-        options.cursor,
-        billTool,
-        cursorFilter,
-        cameraFallback ? billCameraVoteCursor : billVoteCursor,
-      )
-    : undefined;
-  if (after && parseVoteKey(after.key).legislature !== term)
-    throw invalid('cursor', 'The bill vote cursor is for another legislature.');
+  const decoded = options.cursor !== undefined ? decodeBillVoteCursor(options.cursor) : undefined;
+  if (decoded) verifyBillVoteCursor(decoded, identity);
+  const after = decoded?.after;
   if (typeof term !== 'number' || term < 13)
     return {
       key_votes: [],
@@ -564,7 +587,9 @@ export async function findBillVotes(
       covered: [],
       ...(options.all_votes ? { all_votes: { items: [], limit_applied, next_cursor: null } } : {}),
     };
-  let omitted = after && 'coverage' in after ? after.coverage : undefined;
+  let omitted = options.cameraDetailsOmitted ?? decoded?.coverage;
+  const detailsOmitted = Boolean(options.cameraDetailsOmitted || decoded?.cameraDetailsOmitted);
+  const termSourceMissing = options.termSourceMissing ?? decoded?.termSourceMissing;
   const cameraCanMatch = Object.values(cameraVoteMatch(phases)).some((list) => list.length);
   /**
    * The Senate reads first, so a Senate failure surfaces as itself. A bill with no Camera phase
@@ -623,7 +648,8 @@ export async function findBillVotes(
   const { keys, unreadBills, page, covered } = read;
   if (!cameraFallback) notices.push(senateKindNotice());
   notices.push(...unreadBillLinkNotices(unreadBills));
-  if (omitted) notices.push(cameraVotesOmitted(omitted));
+  if (omitted)
+    notices.push(detailsOmitted ? cameraBillOmitted(omitted) : cameraVotesOmitted(omitted));
   return {
     key_votes: keys,
     notices,
@@ -638,6 +664,8 @@ export async function findBillVotes(
               ...(cameraFallback && { cameraFallback }),
               ...(cameraFallbackReason && { cameraFallbackReason }),
               ...(omitted && { coverage: omitted }),
+              ...(detailsOmitted && { cameraDetailsOmitted: true as const }),
+              ...(termSourceMissing && { termSourceMissing }),
             })
           : null,
       },
@@ -645,29 +673,137 @@ export async function findBillVotes(
   };
 }
 
+const billVoteCursorFilters = z.strictObject({
+  include: z.literal('all_votes'),
+  phases: z.array(z.string().min(1)).min(1),
+  term: legislatureSchema,
+});
+
 /** A bill vote continuation; one whose first page left Camera out stays on the Senate. */
 const billVoteCursor = rootSchema
-  .extend({ coverage: partialCoverageSchema.optional() })
+  .extend({
+    coverage: partialCoverageSchema.optional(),
+    cameraDetailsOmitted: z.literal(true).optional(),
+    termSourceMissing: chamberSchema.optional(),
+  })
   .refine(
-    ({ key, coverage }) =>
-      !coverage || (coverage.chamber === 'camera' && key.startsWith('senato:')),
+    ({ key, coverage, cameraDetailsOmitted }) =>
+      (!coverage || (coverage.chamber === 'camera' && key.startsWith('senato:'))) &&
+      (!cameraDetailsOmitted || coverage !== undefined),
   );
 
 const billCameraVoteCursor = rootSchema
   .extend({
     cameraFallback: z.literal(true),
     cameraFallbackReason: upstreamPartialReason.optional(),
+    termSourceMissing: chamberSchema.optional(),
   })
   .refine(({ key }) => key.startsWith('camera:'));
-const billCameraCursorEnvelope = z.object({
+
+const billVoteCursorEnvelope = z.strictObject({
+  version: z.literal(1),
   tool: z.literal(billTool),
-  after: billCameraVoteCursor,
+  filters: billVoteCursorFilters,
+  after: z.union([billCameraVoteCursor, billVoteCursor]),
 });
 
-/** Read the pinned Camera contributor and term before resolving the bill for a vote continuation. */
-export function cameraBillVoteCursor(cursor: string) {
-  const envelope = billCameraCursorEnvelope.safeParse(peekCursor(cursor));
-  if (!envelope.success) return;
-  const { key, cameraFallbackReason } = envelope.data.after;
-  return { legislature: parseVoteKey(key).legislature, reason: cameraFallbackReason };
+export interface DecodedBillVoteCursor {
+  after: z.infer<typeof billCameraVoteCursor> | z.infer<typeof billVoteCursor>;
+  cameraDetailsOmitted: boolean;
+  cameraFallback: boolean;
+  cameraFallbackReason?: UpstreamPartialReason;
+  coverage?: PartialCoverage;
+  legislature: number;
+  phases: string[];
+  termSourceMissing?: Chamber;
+}
+
+/** Validate and decode an itparl_get_bill all_votes cursor before any upstream request. */
+export function decodeBillVoteCursor(cursor: string): DecodedBillVoteCursor {
+  const bytes = Buffer.from(cursor, 'base64url');
+  if (bytes.toString('base64url') !== cursor) throw invalid('cursor', 'Invalid bill vote cursor.');
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    throw invalid('cursor', 'Invalid bill vote cursor.');
+  }
+  const envelope = billVoteCursorEnvelope.safeParse(value);
+  if (!envelope.success) throw invalid('cursor', 'Invalid bill vote cursor.');
+  const {
+    filters: { term, phases: phaseKeys },
+    after,
+  } = envelope.data;
+  if (
+    typeof term !== 'number' ||
+    term < 13 ||
+    !legislatures.some((entry) => entry.legislature === term)
+  ) {
+    throw invalid('cursor', 'The bill vote cursor has an invalid legislature.');
+  }
+  const vote = matchVoteKey(after.key);
+  if (!vote || vote.legislature !== term)
+    throw invalid('cursor', 'The bill vote cursor is for another legislature.');
+  const phases: BillPhase[] = [];
+  for (const phaseKey of phaseKeys) {
+    const matched = matchBillKey(phaseKey);
+    if (
+      !matched?.key ||
+      matched.key !== phaseKey ||
+      matched.number === undefined ||
+      matched.legislature !== term
+    ) {
+      throw invalid('cursor', 'The bill vote cursor contains an invalid bill phase.');
+    }
+    phases.push({
+      key: matched.key,
+      number: matched.number,
+      chamber: matched.chamber,
+      ...(matched.uri ? { uri: matched.uri } : {}),
+    });
+  }
+  const cameraFallback = 'cameraFallback' in after;
+  if (cameraFallback && phases.some((phase) => phase.chamber !== 'camera' || !phase.uri)) {
+    throw invalid('cursor', 'The Camera continuation requires a Camera bill phase.');
+  }
+  const coverage = 'coverage' in after ? after.coverage : undefined;
+  const cameraDetailsOmitted =
+    'cameraDetailsOmitted' in after && after.cameraDetailsOmitted === true;
+  if (cameraDetailsOmitted && !phases.some((phase) => phase.chamber === 'camera' && phase.uri)) {
+    throw invalid('cursor', 'The bill vote cursor contains invalid Camera coverage.');
+  }
+  if (coverage && !Object.values(cameraVoteMatch(phases)).some((list) => list.length)) {
+    throw invalid('cursor', 'The bill vote cursor contains invalid Camera vote coverage.');
+  }
+  return {
+    after,
+    legislature: term,
+    phases: phaseKeys,
+    cameraFallback,
+    ...('cameraFallbackReason' in after && after.cameraFallbackReason
+      ? { cameraFallbackReason: after.cameraFallbackReason }
+      : {}),
+    ...(coverage ? { coverage } : {}),
+    cameraDetailsOmitted,
+    ...(after.termSourceMissing ? { termSourceMissing: after.termSourceMissing } : {}),
+  };
+}
+
+/** Assert that a decoded bill vote cursor matches the resolved bill identity. */
+export function verifyBillVoteCursor(
+  decoded: DecodedBillVoteCursor,
+  identity: {
+    legislature: Legislature;
+    phases: readonly { key: string }[];
+    cameraFallback?: true;
+  },
+): void {
+  if (
+    identity.legislature !== decoded.legislature ||
+    Boolean(identity.cameraFallback) !== decoded.cameraFallback ||
+    identity.phases.length !== decoded.phases.length ||
+    identity.phases.some((phase, index) => phase.key !== decoded.phases[index])
+  ) {
+    throw invalid('cursor', 'The bill vote cursor does not match this bill.');
+  }
 }

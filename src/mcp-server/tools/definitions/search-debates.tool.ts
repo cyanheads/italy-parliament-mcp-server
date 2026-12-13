@@ -21,9 +21,9 @@ export const searchDebatesTool = tool('itparl_search_debates', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A filter is invalid or applies only to Camera discussions.',
+      when: 'A filter is invalid, applies only to Camera discussions, or pairs speaker_id with an incompatible chamber or Camera-only filter.',
       recovery:
-        'Check the date interval and the identifiers and legislatures reference topics. Select Camera when filtering by title or sitting key. Matched speakers require a Camera speaker_id.',
+        'Check the date interval and the identifiers and legislatures reference topics. Select Camera when filtering by title or sitting key. Use a speaker_id from the searched chamber, or omit query and sitting_key to search Senate interventions. Matched speakers require a Camera speaker_id.',
       thrownBy: 'service',
     },
     {

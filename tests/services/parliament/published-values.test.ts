@@ -5,7 +5,11 @@ import {
   canonicalBillPhase,
   isoDate,
   matchBillKey,
+  matchMemberId,
+  matchVoteKey,
   parseBillKey,
+  parseMemberId,
+  parseVoteKey,
 } from '@/services/parliament/identifiers.js';
 import { billFromLabel } from '@/services/parliament/vote-queries.js';
 
@@ -122,6 +126,84 @@ describe('Senate phase keys with a / part or a spaced ordinal (#44)', () => {
     );
     expect(billFromLabel('senato', 19, 'Disegno di legge n. 1234-bis Conversione')).toBeUndefined();
   });
+});
+
+describe('non-throwing member and vote identifier matchers (#51)', () => {
+  it('matches every valid member key and official URI identically to parseMemberId', () => {
+    for (const input of [
+      'camera:301558',
+      'CAMERA:PR4189',
+      'senato:32600',
+      'http://dati.camera.it/ocd/persona.rdf/p301558',
+      'https://dati.camera.it/ocd/persona.rdf/pr4189',
+      'http://dati.camera.it/ocd/deputato.rdf/d301558_19',
+      'http://dati.camera.it/ocd/deputato.rdf/dr4189_k13',
+      'http://dati.camera.it/ocd/deputato.rdf/dr4189_013',
+      'http://dati.camera.it/ocd/deputato.rdf/d301558_costituente',
+      'http://dati.senato.it/senatore/32600',
+      'https://dati.senato.it/senatore/32600.html',
+    ]) {
+      expect(matchMemberId(input), input).toEqual(parseMemberId(input));
+    }
+  });
+
+  it.each([
+    '',
+    'http://dati.camera.it/ocd/organo.rdf/presidenza',
+    'http://dati.senato.it/organo/presidenza',
+    'http://dati.camera.it/ocd/deputato.rdf/d301558_0',
+    'http://dati.camera.it/ocd/deputato.rdf/d301558_k31',
+    'camera:abc',
+    'senato:pr1',
+    'https://example.org/senatore/32600',
+  ])(
+    'returns undefined from matchMemberId and throws invalid_selector from parseMemberId for %s',
+    (input) => {
+      expect(matchMemberId(input)).toBeUndefined();
+      expect(() => parseMemberId(input)).toThrow(
+        expect.objectContaining({
+          data: expect.objectContaining({ field: 'member_id', reason: 'invalid_selector' }),
+        }),
+      );
+    },
+  );
+
+  it('matches every valid vote key and official URI identically to parseVoteKey', () => {
+    for (const input of [
+      'camera:vs19_753_001',
+      'CAMERA:VS19_753_001',
+      'vs19_753_001',
+      'http://dati.camera.it/ocd/votazione.rdf/vs19_753_001',
+      'https://dati.camera.it/ocd/votazione.rdf/vs19_753_001',
+      'senato:19-469-6',
+      'SENATO:19-469-6',
+      'http://dati.senato.it/votazione/19-469-6',
+      'https://dati.senato.it/votazione/19-469-6.html',
+    ]) {
+      expect(matchVoteKey(input), input).toEqual(parseVoteKey(input));
+    }
+  });
+
+  it.each([
+    '',
+    'http://dati.camera.it/ocd/votazione.rdf/bad_id',
+    'http://dati.camera.it/ocd/votazione.rdf/vs0_1_1',
+    'http://dati.senato.it/votazione/0-1-1',
+    'http://dati.senato.it/votazione/19-469',
+    'camera:19-469-6',
+    'senato:vs19_753_001',
+    'https://example.org/votazione/19-469-6',
+  ])(
+    'returns undefined from matchVoteKey and throws invalid_selector from parseVoteKey for %s',
+    (input) => {
+      expect(matchVoteKey(input)).toBeUndefined();
+      expect(() => parseVoteKey(input)).toThrow(
+        expect.objectContaining({
+          data: expect.objectContaining({ field: 'key', reason: 'invalid_selector' }),
+        }),
+      );
+    },
+  );
 });
 
 describe('published date forms', () => {

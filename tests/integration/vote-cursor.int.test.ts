@@ -2,11 +2,13 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { searchVotesTool } from '@/mcp-server/tools/definitions/search-votes.tool.js';
+import { encodeCursor } from '@/services/parliament/pagination.js';
 import {
   camera,
   continuation,
   expectParity,
   installSparqlFixture,
+  isCurrentTermDiscovery,
   literal,
   resultText,
   senate,
@@ -20,18 +22,12 @@ const senateVote = `${senate}votazione/19-481-1`;
 
 afterEach(() => vi.unstubAllGlobals());
 
-function isDiscovery(query: string) {
-  return (
-    query.includes('SELECT (MAX(?leg) AS ?term)') || query.includes('SELECT ?term WHERE { GRAPH')
-  );
-}
-
 function fixture() {
   let initial = true;
   const requests = installSparqlFixture((query, chamber) => {
     const upper = chamber === 'senato';
     const published = upper ? uri(`${senate}osr/favorevole`) : literal('Favorevole');
-    if (isDiscovery(query)) {
+    if (isCurrentTermDiscovery(query)) {
       if (upper && initial) return new Response(null, { status: 403 });
       return [{ term: upper ? literal('18') : uri(`${camera}legislatura.rdf/repubblica_19`) }];
     }
@@ -106,7 +102,7 @@ it('pins default-term qualification separately from vote contributors and rechec
   expect(next.notices).toEqual(first.notices);
   expect(next.sources).toEqual(first.sources);
   expect(next.legislature_applied).toBe(19);
-  expect(requests.some(({ query }) => isDiscovery(query))).toBe(false);
+  expect(requests.some(({ query }) => isCurrentTermDiscovery(query))).toBe(false);
 
   const fresh = await runToolContract(searchVotesTool, input);
   expect(fresh).toMatchObject({
@@ -121,5 +117,46 @@ it('pins default-term qualification separately from vote contributors and rechec
   );
   expect(explicit.notices).not.toContainEqual(notice);
   expect(explicit.sources).toEqual(first.sources);
-  expect(requests.some(({ query }) => isDiscovery(query))).toBe(false);
+  expect(requests.some(({ query }) => isCurrentTermDiscovery(query))).toBe(false);
+});
+
+it('rejects tampered vote cursors carrying termSourceMissing on explicit legislature or single-chamber scope (#55)', async () => {
+  const requests = installSparqlFixture(() => {
+    throw new Error('Tampered vote cursors must not reach upstream endpoints.');
+  });
+  const cases = [
+    {
+      input: { legislature: 19, limit: 1 },
+      filters: { chamber: 'both', legislature: 19, kind: 'any' },
+      after: {
+        term: 19,
+        root: { key: 'camera:vs19_756_002', date: '2026-10-02' },
+        coverage: [],
+        covered: ['camera', 'senato'],
+        termSourceMissing: 'senato',
+        memberNotices: [],
+      },
+    },
+    {
+      input: { chamber: 'camera' as const, limit: 1 },
+      filters: { chamber: 'camera', kind: 'any' },
+      after: {
+        term: 19,
+        root: { key: 'camera:vs19_756_002', date: '2026-10-02' },
+        coverage: [],
+        covered: ['camera'],
+        termSourceMissing: 'senato',
+        memberNotices: [],
+      },
+    },
+  ];
+  for (const { input, filters, after } of cases) {
+    const cursor = encodeCursor('itparl_search_votes', filters, after);
+    const rejected = await runToolContract(searchVotesTool, { ...input, cursor });
+    expect(rejected).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+    });
+  }
+  expect(requests).toHaveLength(0);
 });

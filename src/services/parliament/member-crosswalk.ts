@@ -1,7 +1,7 @@
 /** @fileoverview Verify official Senate links to Camera people in both directions. */
 
 import { cameraWhere } from './camera-sparql.js';
-import { cameraDeputyPrefix, type MemberId, parseMemberId } from './identifiers.js';
+import { cameraDeputyPrefix, type MemberId, matchMemberId, parseMemberId } from './identifiers.js';
 import type { Notice } from './pagination.js';
 import { batchSenateQuery, type Chamber, select, sparqlPrefixes } from './sparql-client.js';
 import { rdfLiteral } from './sparql-literal.js';
@@ -132,13 +132,17 @@ async function verifySenators(
     if (!person || !target || cameraTarget.exec(target)?.[1] !== term) continue;
     const match = targets.get(target);
     const verified = match && checked.get(match);
-    if (verified) links.get(parseMemberId(person).key)?.people.set(verified.key, verified);
+    const senator = matchMemberId(person);
+    if (verified && senator?.chamber === 'senato')
+      links.get(senator.key)?.people.set(verified.key, verified);
   }
   for (const row of rows) {
     const person = row.person?.value;
     const mandate = row.mandate?.value;
     if (!person || !mandate) continue;
-    const key = parseMemberId(person).key;
+    const senator = matchMemberId(person);
+    if (senator?.chamber !== 'senato') continue;
+    const key = senator.key;
     const link = links.get(key);
     if (!link) continue;
     const term = senateTerm.exec(mandate)?.[1];
@@ -223,7 +227,8 @@ export async function senateCounterparts(
     const person = row.person?.value;
     const target = row.target?.value;
     if (!person || !target || !cameraTarget.test(target)) continue;
-    const senator = parseMemberId(person);
+    const senator = matchMemberId(person);
+    if (senator?.chamber !== 'senato') continue;
     const camera = parseMemberId(target);
     const matches = byCamera.get(camera.key) ?? new Map<string, MemberId>();
     matches.set(senator.key, senator);

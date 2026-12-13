@@ -93,8 +93,8 @@ function legislatureFromString(value: string): Legislature | undefined {
   return legislatureSchema.safeParse(value).data;
 }
 
-/** Normalize a member key, Camera person or mandate URI, or Senate senator URI. */
-export function parseMemberId(input: string): MemberId {
+/** Read a member key, Camera person or mandate URI, or Senate senator URI, or undefined when unrecognized. */
+export function matchMemberId(input: string): MemberId | undefined {
   const value = input.trim();
   const cameraKey = /^camera:(pr\d+|\d+)$/iu.exec(value)?.[1]?.toLowerCase();
   const senateKey = /^senato:(\d+)$/iu.exec(value)?.[1];
@@ -105,7 +105,7 @@ export function parseMemberId(input: string): MemberId {
   const senato = /^https?:\/\/dati\.senato\.it\/senatore\/(\d+)(?:\.html)?$/u.exec(value);
   const cameraId = cameraKey ?? (camera?.[1] ?? camera?.[2] ?? camera?.[3])?.replace(/^r/u, 'pr');
   const id = cameraId ?? senateKey ?? senato?.[1];
-  if (!id) throw invalidSelector('member_id');
+  if (!id) return;
   const chamber = cameraId ? 'camera' : 'senato';
   const uri = cameraId
     ? `http://dati.camera.it/ocd/persona.rdf/p${id.replace(/^pr/u, 'r')}`
@@ -113,13 +113,20 @@ export function parseMemberId(input: string): MemberId {
   return { chamber, id, key: `${chamber}:${id}`, uri };
 }
 
+/** Normalize a member key, Camera person or mandate URI, or Senate senator URI. */
+export function parseMemberId(input: string): MemberId {
+  const member = matchMemberId(input);
+  if (!member) throw invalidSelector('member_id');
+  return member;
+}
+
 /** Prefix of a Camera deputy URI, including the separator before the legislature. */
 export function cameraDeputyPrefix(member: MemberId): string {
   return `http://dati.camera.it/ocd/deputato.rdf/d${member.id.replace(/^pr/u, 'r')}_`;
 }
 
-/** Normalize a vote key or its published Camera or Senate URI. */
-export function parseVoteKey(input: string): VoteKey {
+/** Read a vote key or its published Camera or Senate URI, or undefined when unrecognized. */
+export function matchVoteKey(input: string): VoteKey | undefined {
   const value = input.trim();
   const cameraKey = /^(?:camera:)?(vs([1-9]\d*)_\d+_\d+)$/iu.exec(value);
   const camera =
@@ -130,13 +137,18 @@ export function parseVoteKey(input: string): VoteKey {
     /^https?:\/\/dati\.senato\.it\/votazione\/([1-9]\d*-\d+-\d+)(?:\.html)?$/u.exec(value);
   const id = camera?.[1]?.toLowerCase() ?? senato?.[1];
   const legislature = Number(camera?.[2] ?? senato?.[1]?.split('-')[0]);
-  if (!id || !Number.isSafeInteger(legislature)) {
-    throw invalidSelector('key');
-  }
+  if (!id || !Number.isSafeInteger(legislature)) return;
   const chamber = camera ? 'camera' : 'senato';
   const uri =
     (camera ? 'http://dati.camera.it/ocd/votazione.rdf/' : 'http://dati.senato.it/votazione/') + id;
   return { chamber, legislature, id, key: `${chamber}:${id}`, uri };
+}
+
+/** Normalize a vote key or its published Camera or Senate URI. */
+export function parseVoteKey(input: string): VoteKey {
+  const vote = matchVoteKey(input);
+  if (!vote) throw invalidSelector('key');
+  return vote;
 }
 
 /** The proposal numbers that open a phase number, such as `427-731-888`. */

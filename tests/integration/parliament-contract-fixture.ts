@@ -137,3 +137,10 @@ export function expectParity(result: Awaited<ReturnType<typeof runToolContract>>
 export function continuation(data: Record<string, unknown>) {
   return z.string().min(1).parse(data.next_cursor);
 }
+
+/** Match the current-legislature discovery query sent to either chamber. */
+export function isCurrentTermDiscovery(query: string) {
+  return (
+    query.includes('SELECT (MAX(?leg) AS ?term)') || query.includes('SELECT ?term WHERE { GRAPH')
+  );
+}

@@ -302,6 +302,57 @@ describe('itparl_get_vote', () => {
       true,
     );
   });
+
+  it.each([
+    {
+      label: 'unrecognized Camera roster member URI',
+      chamber: 'camera' as const,
+      key: 'camera:vs19_999_003',
+      voteUri: `${camera}votazione.rdf/vs19_999_003`,
+      badMember: `${camera}organo.rdf/presidenza`,
+    },
+    {
+      label: 'cross-chamber Senate member URI in Camera roster',
+      chamber: 'camera' as const,
+      key: 'camera:vs19_999_004',
+      voteUri: `${camera}votazione.rdf/vs19_999_004`,
+      badMember: senator,
+    },
+    {
+      label: 'cross-chamber Camera member URI in Senate roster',
+      chamber: 'senato' as const,
+      key: 'senato:19-999-4',
+      voteUri: `${senate}votazione/19-999-4`,
+      badMember: cameraMember,
+    },
+  ])(
+    'classifies $label in readVoteRoster as upstream_invalid_response rather than invalid_selector',
+    async ({ chamber, key, voteUri, badMember }) => {
+      installSparqlFixture((query, target) => {
+        expect(target).toBe(chamber);
+        if (chamber === 'camera') {
+          if (query.includes('SELECT DISTINCT ?v ?property'))
+            return [{ v: uri(voteUri), property: uri(`${dc}date`), value: literal('20261023') }];
+          if (query.includes('SELECT DISTINCT ?member ?published'))
+            return [{ member: uri(badMember), published: literal('Favorevole') }];
+          return [];
+        }
+        if (query.includes('SELECT DISTINCT ?v ?label'))
+          return [{ v: uri(voteUri), esito: literal('approvato') }];
+        if (query.includes('SELECT DISTINCT ?member ?published'))
+          return [{ member: uri(badMember), published: uri(`${osr}favorevole`) }];
+        return [];
+      });
+      const failed = await runToolContract(getVoteTool, { key });
+      expect(failed).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: { data: { reason: 'upstream_invalid_response', chamber } },
+        },
+      });
+      expect(resultText(failed)).toContain('invalid electronic vote record');
+    },
+  );
 });
 
 describe('itparl_search_votes', () => {
@@ -1139,5 +1190,56 @@ describe('itparl_search_votes', () => {
       notices: [{ code: 'legislature_coverage', reference_topic: 'legislatures' }],
     });
     expect(requests).toHaveLength(0);
+  });
+
+  it('classifies an unrecognized vote URI in parseVoteRoots as upstream_invalid_response and degrades two-chamber search', async () => {
+    const healthySenate = `${senate}votazione/19-998-1`;
+    const badCameraVote = `${camera}votazione.rdf/not_a_vote_key`;
+    installSparqlFixture((query, chamber) => {
+      if (chamber === 'camera') {
+        if (query.includes('AS ?orderDate'))
+          return [{ v: uri(badCameraVote), orderDate: literal('20261115') }];
+        return [];
+      }
+      if (query.includes('AS ?orderDate'))
+        return [{ v: uri(healthySenate), orderDate: literal('2026-11-15') }];
+      if (query.includes('SELECT DISTINCT ?v ?label'))
+        return [{ v: uri(healthySenate), esito: literal('approvato') }];
+      return [];
+    });
+
+    const single = await runToolContract(searchVotesTool, {
+      chamber: 'camera',
+      legislature: 19,
+      date_from: '2026-11-15',
+      date_to: '2026-11-15',
+    });
+    expect(single).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { data: { reason: 'upstream_invalid_response', chamber: 'camera' } },
+      },
+    });
+    expect(resultText(single)).toContain('invalid electronic vote record');
+
+    const degraded = expectParity(
+      await runToolContract(searchVotesTool, {
+        chamber: 'both',
+        legislature: 19,
+        date_from: '2026-11-15',
+        date_to: '2026-11-15',
+      }),
+    );
+    expect(degraded).toMatchObject({
+      items: [{ key: 'senato:19-998-1', outcome: 'approved' }],
+      sources: [{ chamber: 'senato' }],
+      notices: expect.arrayContaining([
+        expect.objectContaining({
+          code: 'partial_source_coverage',
+          chamber: 'camera',
+          reason: 'upstream_invalid_response',
+        }),
+      ]),
+    });
   });
 });

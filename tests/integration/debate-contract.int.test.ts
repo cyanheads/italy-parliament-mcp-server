@@ -2,19 +2,24 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { searchDebatesTool } from '@/mcp-server/tools/definitions/search-debates.tool.js';
+import { encodeCursor } from '@/services/parliament/pagination.js';
 import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
 import {
   camera,
   continuation,
   expectParity,
   installSparqlFixture,
+  isCurrentTermDiscovery,
   literal,
   resultText,
   senate,
   uri,
 } from './parliament-contract-fixture.js';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 it('hydrates a full Senate intervention page and continues through the equal-date tail', async () => {
   const ids = Array.from({ length: 103 }, (_, index) => `int_aula-193103-481-${193103 - index}`);
@@ -1096,4 +1101,441 @@ it('batches multi-phase Senate debate root queries within the 1,900-byte GET URL
   ]);
   const rootCalls = requests.filter(({ query }) => query.includes('SELECT DISTINCT ?root ?term'));
   expect(rootCalls.length).toBeGreaterThanOrEqual(2);
+});
+
+it('allows valid both-chamber speaker searches and ignores blank conflicting filters', async () => {
+  const senateRoot = uri(`${senate}intervento/19-481-20`);
+  const senateSitting = uri(`${senate}sedutaassemblea/19-481`);
+  const camRoot = uri(`${camera}discussione.rdf/d19_753_05`);
+  const camSitting = uri(`${camera}seduta.rdf/s19_753`);
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'senato') {
+      if (query.includes('SELECT DISTINCT ?root ?term'))
+        return [
+          {
+            root: senateRoot,
+            sitting: senateSitting,
+            term: literal('19'),
+            day: literal('2026-09-09'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?root ?number'))
+        return [
+          {
+            root: senateRoot,
+            number: literal('481'),
+            senator: uri(`${senate}senatore/32600`),
+            name: literal('Ada Rossi'),
+          },
+        ];
+    } else {
+      if (query.includes('SELECT DISTINCT ?root ?term'))
+        return [
+          {
+            root: camRoot,
+            sitting: camSitting,
+            term: uri(`${camera}legislatura.rdf/repubblica_19`),
+            day: literal('20260909'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?root ?kind'))
+        return [{ root: camRoot, kind: literal('title'), value: literal('Scuola') }];
+      if (query.includes('SELECT DISTINCT ?root ?intervention ?deputy')) return [];
+    }
+    throw new Error(`Unexpected debate request ${query}`);
+  });
+
+  // Valid both-chamber search with Senate speaker and no Camera-only filters hits Senate only.
+  const senateSpeaker = expectParity(
+    await runToolContract(searchDebatesTool, {
+      chamber: 'both',
+      speaker_id: 'senato:32600',
+      legislature: 19,
+    }),
+  );
+  expect(senateSpeaker).toMatchObject({
+    items: [{ key: 'senato:19-481-20', chamber: 'senato', senator: { member_id: 'senato:32600' } }],
+    sources: [{ chamber: 'senato' }],
+  });
+  expect(senateSpeaker.notices).not.toContainEqual(
+    expect.objectContaining({ code: 'camera_debate_filters' }),
+  );
+  expect(senateSpeaker.notices).not.toContainEqual(
+    expect.objectContaining({ code: 'debate_coverage' }),
+  );
+  expect(requests.every(({ chamber }) => chamber === 'senato')).toBe(true);
+
+  // Blank Camera-only filters with a Senate speaker are stripped before validation.
+  const blankCameraFilters = expectParity(
+    await runToolContract(searchDebatesTool, {
+      chamber: 'both',
+      speaker_id: 'senato:32600',
+      query: '   ',
+      sitting_key: '\t',
+      legislature: 19,
+    }),
+  );
+  expect(blankCameraFilters).toMatchObject({
+    items: [{ key: 'senato:19-481-20', chamber: 'senato' }],
+    sources: [{ chamber: 'senato' }],
+    notices: expect.arrayContaining([
+      { code: 'blank_filter_ignored', message: 'Ignored blank filters: query, sitting_key.' },
+    ]),
+  });
+
+  // Valid both-chamber search with Camera speaker + Camera-only filter hits Camera only with notice.
+  const cameraStart = requests.length;
+  const cameraSpeaker = expectParity(
+    await runToolContract(searchDebatesTool, {
+      chamber: 'both',
+      speaker_id: 'camera:301558',
+      query: 'Scuola',
+      legislature: 19,
+    }),
+  );
+  expect(cameraSpeaker).toMatchObject({
+    items: [{ key: 'camera:d19_753_05', chamber: 'camera' }],
+    sources: [{ chamber: 'camera' }],
+    notices: expect.arrayContaining([expect.objectContaining({ code: 'camera_debate_filters' })]),
+  });
+  expect(requests.slice(cameraStart).every(({ chamber }) => chamber === 'camera')).toBe(true);
+
+  // Blank speaker_id with an explicit chamber is ignored rather than rejected.
+  const blankSpeaker = expectParity(
+    await runToolContract(searchDebatesTool, {
+      chamber: 'camera',
+      speaker_id: '  ',
+      legislature: 19,
+    }),
+  );
+  expect(blankSpeaker).toMatchObject({
+    items: [{ key: 'camera:d19_753_05', chamber: 'camera' }],
+    notices: expect.arrayContaining([
+      { code: 'blank_filter_ignored', message: 'Ignored blank filters: speaker_id.' },
+    ]),
+  });
+});
+
+it('rejects incompatible chamber and speaker_id combinations before bill lookup with recovery on both surfaces', async () => {
+  const requests = installSparqlFixture(() => {
+    throw new Error('Incompatible debate selectors must not reach upstream endpoints.');
+  });
+  const cases = [
+    { sitting_key: 'camera:s19_309', speaker_id: 'senato:32600' },
+    { query: 'scuola', speaker_id: 'senato:32600' },
+    {
+      chamber: 'both' as const,
+      query: 'scuola',
+      speaker_id: `${senate}senatore/32600`,
+      bill_key: '19:C.3189',
+    },
+    {
+      chamber: 'both' as const,
+      sitting_key: 'camera:s19_309',
+      speaker_id: 'senato:32600',
+      bill_key: '19:C.3189',
+    },
+    { chamber: 'camera' as const, speaker_id: 'senato:32600' },
+    {
+      chamber: 'camera' as const,
+      speaker_id: 'senato:32600',
+      query: 'scuola',
+      bill_key: '19:C.3189',
+    },
+    { chamber: 'senato' as const, speaker_id: 'camera:301558' },
+    {
+      chamber: 'senato' as const,
+      speaker_id: `${camera}persona.rdf/p301558`,
+      bill_key: '19:C.3189',
+    },
+  ];
+  for (const args of cases) {
+    const result = await runToolContract(searchDebatesTool, args);
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          data: {
+            reason: 'invalid_selector',
+            field: 'speaker_id',
+            recovery: {
+              hint: expect.stringContaining('Use a speaker_id from the searched chamber'),
+            },
+          },
+        },
+      },
+    });
+    const text = resultText(result);
+    expect(text).toContain('Use a speaker_id from the searched chamber');
+    expect(text).toContain('omit query and sitting_key');
+  }
+
+  // speakers: "matched" validation still runs before the incompatible chamber/speaker check.
+  const matched = await runToolContract(searchDebatesTool, {
+    chamber: 'senato',
+    speaker_id: 'camera:301558',
+    speakers: 'matched',
+    bill_key: '19:C.3189',
+  });
+  expect(matched).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: {
+        data: {
+          reason: 'invalid_selector',
+          field: 'speakers',
+          recovery: {
+            hint: expect.stringContaining('Matched speakers require a Camera speaker_id'),
+          },
+        },
+      },
+    },
+  });
+  expect(resultText(matched)).toContain('Matched speakers require a Camera speaker_id');
+  expect(requests).toHaveLength(0);
+});
+
+it('emits and persists partial_current_term_coverage for unqualified bill_key debate searches (#55)', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2027-02-01T12:00:00Z'));
+  const iter = `${senate}iterDdl/77100`;
+  const ddl = `${senate}ddl/77100`;
+  const sitting = `${senate}sedutaassemblea/19-771`;
+  const intA = `${senate}intervento/19-771-2`;
+  const intB = `${senate}intervento/19-771-1`;
+  const partialTermNotice = expect.objectContaining({
+    code: 'partial_current_term_coverage',
+    message: expect.stringMatching(/Current legislature 19.*Senate.*Camera/u),
+    reference_topic: 'legislatures',
+  });
+
+  // 1. Missing unqualified bill_key still emits partial_current_term_coverage.
+  installSparqlFixture((query, chamber) => {
+    if (isCurrentTermDiscovery(query)) {
+      return chamber === 'camera'
+        ? new Response(null, { status: 503, headers: { 'retry-after': '3600' } })
+        : [{ term: literal('19') }];
+    }
+    return [];
+  });
+  const missing = expectParity(await runToolContract(searchDebatesTool, { bill_key: 'S.999999' }));
+  expect(missing.notices).toContainEqual(partialTermNotice);
+
+  // 2. Found unqualified bill_key emits the notice once on page 1 and retains it on page 2
+  //    without re-querying currentLegislature even after Camera recovers (and disagrees).
+  let cameraDown = true;
+  const requests = installSparqlFixture((query, chamber) => {
+    if (isCurrentTermDiscovery(query)) {
+      if (chamber === 'camera' && cameraDown)
+        return new Response(null, { status: 503, headers: { 'retry-after': '3600' } });
+      return [
+        {
+          term:
+            chamber === 'senato' ? literal('19') : uri(`${camera}legislatura.rdf/repubblica_18`),
+        },
+      ];
+    }
+    if (chamber === 'senato') {
+      if (query.includes('SELECT DISTINCT ?root ?term') && query.includes('osr:fase')) {
+        if (query.includes('"s.7710"')) return [{ root: uri(iter), term: literal('19') }];
+        return [];
+      }
+      if (query.includes('?orderRead ?key ?title')) {
+        return [
+          {
+            root: uri(iter),
+            phase: uri(ddl),
+            orderRead: literal('1'),
+            key: literal('S.7710'),
+            title: literal('Disegno dibattiti'),
+          },
+        ];
+      }
+      if (query.includes('SELECT DISTINCT ?root ?term') && query.includes('?sitting')) {
+        const rows = [
+          {
+            root: uri(intA),
+            sitting: uri(sitting),
+            term: literal('19'),
+            day: literal('2026-04-02'),
+          },
+          {
+            root: uri(intB),
+            sitting: uri(sitting),
+            term: literal('19'),
+            day: literal('2026-04-01'),
+          },
+        ];
+        return query.includes(`STR(?root) < "${intA}"`) ? rows.slice(1) : rows;
+      }
+      if (query.includes('SELECT DISTINCT ?root ?number')) {
+        return [intA, intB]
+          .filter((id) => query.includes(`<${id}>`))
+          .map((id) => ({
+            root: uri(id),
+            number: literal('771'),
+            senator: uri(`${senate}senatore/32600`),
+            name: literal('Ada Rossi'),
+          }));
+      }
+      return [];
+    }
+    return [];
+  });
+
+  const page1 = searchDebatesTool.output.parse(
+    expectParity(await runToolContract(searchDebatesTool, { bill_key: 'S.7710', limit: 1 })),
+  );
+  expect(page1).toMatchObject({
+    items: [{ key: 'senato:19-771-2' }],
+    legislature_applied: 19,
+  });
+  expect(page1.notices.filter(({ code }) => code === 'partial_current_term_coverage')).toEqual([
+    partialTermNotice,
+  ]);
+
+  cameraDown = false;
+  requests.length = 0;
+  const page2 = searchDebatesTool.output.parse(
+    expectParity(
+      await runToolContract(searchDebatesTool, {
+        bill_key: 'S.7710',
+        limit: 1,
+        cursor: continuation(page1),
+      }),
+    ),
+  );
+  expect(page2).toMatchObject({
+    items: [{ key: 'senato:19-771-1' }],
+    next_cursor: null,
+    legislature_applied: 19,
+  });
+  expect(page2.notices.filter(({ code }) => code === 'partial_current_term_coverage')).toEqual([
+    partialTermNotice,
+  ]);
+  expect(requests.some(({ query }) => isCurrentTermDiscovery(query))).toBe(false);
+
+  // Explicit legislature or qualified bill_key emits no partial_current_term_coverage and makes 0 discovery calls.
+  requests.length = 0;
+  const qualified = expectParity(
+    await runToolContract(searchDebatesTool, { bill_key: '19:S.7710', limit: 1 }),
+  );
+  expect(qualified.notices).not.toContainEqual(partialTermNotice);
+  const explicitTerm = expectParity(
+    await runToolContract(searchDebatesTool, { bill_key: 'S.7710', legislature: 19, limit: 1 }),
+  );
+  expect(explicitTerm.notices).not.toContainEqual(partialTermNotice);
+  expect(requests.some(({ query }) => isCurrentTermDiscovery(query))).toBe(false);
+
+  // 3. Tampered cursors carrying termSourceMissing are rejected with invalid_cursor and 0 upstream requests.
+  requests.length = 0;
+  const tamperedAfter = {
+    legislature: 19,
+    active: ['senato'],
+    missing: [],
+    senato: { date: '2026-04-02', key: 'senato:19-771-2' },
+    termSourceMissing: 'camera',
+  };
+  const tamperedCases = [
+    {
+      input: { chamber: 'both' as const },
+      filters: {
+        chamber: 'both',
+        query: undefined,
+        sitting_key: undefined,
+        speaker_id: undefined,
+        bill_key: undefined,
+      },
+    },
+    {
+      input: { chamber: 'both' as const, bill_key: '19:S.7710' },
+      filters: {
+        chamber: 'both',
+        query: undefined,
+        sitting_key: undefined,
+        speaker_id: undefined,
+        bill_key: '19:S.7710',
+      },
+    },
+    {
+      input: { chamber: 'both' as const, bill_key: 'S.7710', legislature: 19 },
+      filters: {
+        chamber: 'both',
+        legislature: 19,
+        query: undefined,
+        sitting_key: undefined,
+        speaker_id: undefined,
+        bill_key: 'S.7710',
+      },
+    },
+    {
+      input: { chamber: 'both' as const, bill_key: ddl },
+      filters: {
+        chamber: 'both',
+        query: undefined,
+        sitting_key: undefined,
+        speaker_id: undefined,
+        bill_key: ddl,
+      },
+    },
+  ];
+  for (const { input, filters } of tamperedCases) {
+    const cursor = encodeCursor('itparl_search_debates', filters, tamperedAfter);
+    const rejected = await runToolContract(searchDebatesTool, { ...input, cursor });
+    expect(rejected).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+    });
+  }
+  const preModernDebateCursor = encodeCursor(
+    'itparl_search_debates',
+    {
+      chamber: 'both',
+      query: undefined,
+      sitting_key: undefined,
+      speaker_id: undefined,
+      bill_key: 'S.7710',
+    },
+    { ...tamperedAfter, legislature: 12 },
+  );
+  const rejectedPreModernDebate = await runToolContract(searchDebatesTool, {
+    chamber: 'both',
+    bill_key: 'S.7710',
+    cursor: preModernDebateCursor,
+  });
+  expect(rejectedPreModernDebate).toMatchObject({
+    isError: true,
+    structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+  });
+  expect(requests).toHaveLength(0);
+
+  // 4. Pre-existing debate cursor without termSourceMissing remains accepted.
+  const legacyCursor = encodeCursor(
+    'itparl_search_debates',
+    {
+      chamber: 'both',
+      query: undefined,
+      sitting_key: undefined,
+      speaker_id: undefined,
+      bill_key: 'S.7710',
+    },
+    {
+      legislature: 19,
+      active: ['senato'],
+      missing: [],
+      senato: { date: '2026-04-02', key: 'senato:19-771-2' },
+    },
+  );
+  const legacyPage = expectParity(
+    await runToolContract(searchDebatesTool, {
+      bill_key: 'S.7710',
+      limit: 1,
+      cursor: legacyCursor,
+    }),
+  );
+  expect(legacyPage).toMatchObject({
+    items: [{ key: 'senato:19-771-1' }],
+    next_cursor: null,
+  });
+  expect(legacyPage.notices).not.toContainEqual(partialTermNotice);
 });

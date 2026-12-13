@@ -9,6 +9,7 @@ import {
   type Legislature,
   legislatureSchema,
   type MemberId,
+  matchMemberId,
   parseMemberId,
 } from './identifiers.js';
 import {
@@ -46,6 +47,7 @@ import {
   sparqlPrefixes,
 } from './sparql-client.js';
 import { rdfLiteral, searchTerms } from './sparql-literal.js';
+import { partialCurrentTermNotice } from './votes.js';
 
 const toolName = 'itparl_search_members';
 const allChambers = ['camera', 'senato'] as const;
@@ -103,6 +105,7 @@ const cursorSchema = z.strictObject({
   camera: sortSchema.optional(),
   senato: sortSchema.optional(),
   coverage: partialCoverageSchema.optional(),
+  termSourceMissing: chamberSchema.optional(),
 });
 type Sort = z.infer<typeof sortSchema>;
 type State = z.infer<typeof cursorSchema>;
@@ -322,9 +325,10 @@ async function candidates(
       for (const row of rows) {
         const key = row.p?.value;
         if (!key) throw invalidResponse('senato');
-        const id = parseMemberId(key);
+        const id = matchMemberId(key);
+        if (id?.chamber !== 'senato') throw invalidResponse('senato');
         const sort = sortSchema.safeParse([row.l?.value, row.f?.value, id.key]);
-        if (id.chamber !== 'senato' || !sort.success) throw invalidResponse('senato');
+        if (!sort.success) throw invalidResponse('senato');
         lastSort = sort.data;
         if (!clientFilter || matchesMemberQuery(sort.data[1], sort.data[0], predicate.query)) {
           matched.push({ id, sort: sort.data });
@@ -356,9 +360,10 @@ async function candidates(
   return rows.map((row) => {
     const key = row.person?.value;
     if (!key) throw invalidResponse(chamber);
-    const id = parseMemberId(key);
+    const id = matchMemberId(key);
+    if (id?.chamber !== chamber) throw invalidResponse(chamber);
     const sort = sortSchema.safeParse([row.last?.value, row.first?.value, id.key]);
-    if (id.chamber !== chamber || !sort.success) throw invalidResponse(chamber);
+    if (!sort.success) throw invalidResponse(chamber);
     return { id, sort: sort.data };
   });
 }
@@ -621,10 +626,13 @@ export async function searchMembers(
     );
   const term = legislature ?? (active ? currentTerm : undefined);
   const applicable = scoped.filter((source) => supports(source, term));
+  const tracksCurrentTermCheck = refSources.length === 2 && (active || legislature === undefined);
   const omitted = prior?.coverage?.chamber;
   if (
     prior &&
     (prior.term !== term ||
+      (prior.termSourceMissing !== undefined &&
+        (!tracksCurrentTermCheck || prior.currentTerm === undefined || prior.currentTerm < 13)) ||
       (omitted && (applicable.length !== 2 || !applicable.includes(omitted))) ||
       allChambers.some(
         (source) =>
@@ -640,9 +648,22 @@ export async function searchMembers(
       ? await findGroup(groupChamber, groupMatch[2], signal)
       : undefined;
   const today = prior?.today ?? new Date().toISOString().slice(0, 10);
+  const termSourceMissing =
+    prior?.termSourceMissing ??
+    (tracksCurrentTermCheck && reference?.notices.length
+      ? allChambers.find((source) => !reference.completed.some((entry) => entry.chamber === source))
+      : undefined);
   const predicate = { query, term, group, active, today };
-  const state = prior ?? { ...(term !== undefined && { term }), currentTerm, today };
+  const state = prior ?? {
+    ...(term !== undefined && { term }),
+    currentTerm,
+    today,
+    ...(termSourceMissing && { termSourceMissing }),
+  };
   const { limit_applied, notices } = applyLimit(limit, 100);
+  if (termSourceMissing && currentTerm !== undefined) {
+    notices.push(partialCurrentTermNotice(currentTerm, termSourceMissing));
+  }
   if (currentTerm === undefined)
     notices.push({
       code: 'current_legislature_disagreement',
