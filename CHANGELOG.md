@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.5](changelog/0.2.x/0.2.5.md) — 2026-12-13
+
+Add exact act-number filtering to itparl_search_questions, degrade itparl_get_bill on Camera outages, pre-validate bill vote cursors, surface partial current-term notices, and harden presiding links, debate speaker filters, and upstream URI parsing.
+
 ## [0.2.4](changelog/0.2.x/0.2.4.md) — 2026-12-10 · 🛡️ Security
 
 Fix itparl_get_bill Senate hydration, send curated Camera queries in forms the Camera gateway accepts, accept bill keys with a slash part or spaced ordinal, and correct member memberships, rapporteurs, and bill counts.
