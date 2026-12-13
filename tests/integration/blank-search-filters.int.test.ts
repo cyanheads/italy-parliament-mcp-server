@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { searchBillsTool } from '@/mcp-server/tools/definitions/search-bills.tool.js';
 import { searchDebatesTool } from '@/mcp-server/tools/definitions/search-debates.tool.js';
 import { searchMembersTool } from '@/mcp-server/tools/definitions/search-members.tool.js';
+import { searchQuestionsTool } from '@/mcp-server/tools/definitions/search-questions.tool.js';
 import { searchVotesTool } from '@/mcp-server/tools/definitions/search-votes.tool.js';
 import { noticeSchema } from '@/services/parliament/pagination.js';
 import {
@@ -38,6 +39,11 @@ const cases = [
     filters: { chamber: 'camera', legislature: 14 },
     blanks: { group_id: ' ', query: '\t' },
   },
+  {
+    tool: searchQuestionsTool,
+    filters: { legislature: 19, date_from: '2026-12-03' },
+    blanks: { addressee: '   ', member_id: ' ', number: '\t', type: '' },
+  },
 ] as const;
 
 it.each(cases)(
@@ -63,7 +69,7 @@ it.each(cases)(
   },
 );
 
-it.each([searchBillsTool, searchVotesTool, searchDebatesTool])(
+it.each([searchBillsTool, searchVotesTool, searchDebatesTool, searchQuestionsTool])(
   'rejects whitespace-only ISO dates for $name',
   async (tool) => {
     const requests = installSparqlFixture(() => []);

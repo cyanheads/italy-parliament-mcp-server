@@ -50,6 +50,15 @@ it.each([
   ['query_constraints', { chamber: 'senato', constraint: 'dialect' }],
   ['prefixes', { prefix: 'ocd', namespace: camera }],
   ['search_syntax', { tool: 'itparl_search_members' }],
+  [
+    'search_syntax',
+    {
+      tool: 'itparl_search_questions',
+      field: 'number',
+      match_mode: 'exact',
+      example: '4-03821',
+    },
+  ],
   ['legislatures', { legislature: 19, roman: 'XIX', coverage: expect.anything() }],
 ] as const)('returns all bundled %s rows without fetching', async (topic, row) => {
   const requests = installSparqlFixture(() => []);

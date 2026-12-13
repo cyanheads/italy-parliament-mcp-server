@@ -12,7 +12,7 @@ import { formatResult } from '../../../services/parliament/result-format.js';
 export const searchQuestionsTool = tool('itparl_search_questions', {
   title: 'Search parliamentary questions',
   description:
-    'Find Italian parliamentary oversight acts by chamber, legislature, act type, signatory, or presentation date. Recipient office and completion filters search Camera only. Match full act types from the question_types reference case-insensitively.',
+    'Find Italian parliamentary oversight acts by chamber, legislature, published act number, act type, signatory, or presentation date. Recipient office and completion filters search Camera only. Match full act types from the question_types reference case-insensitively.',
   annotations: { readOnlyHint: true },
   input: questionInput,
   output: questionOutput,
@@ -42,7 +42,7 @@ export const searchQuestionsTool = tool('itparl_search_questions', {
     },
   ],
   handler: (input, ctx) =>
-    runSearchWithBlankFilterNotice(input, ['addressee', 'member_id', 'type'], (filters) =>
+    runSearchWithBlankFilterNotice(input, ['addressee', 'member_id', 'number', 'type'], (filters) =>
       searchQuestions(filters, ctx.signal),
     ),
   format: formatResult,

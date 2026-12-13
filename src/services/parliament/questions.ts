@@ -104,7 +104,10 @@ function typeFilter(type: string) {
 
 function criteria(
   chamber: Chamber,
-  input: Pick<Input, 'legislature' | 'type' | 'date_from' | 'date_to' | 'addressee' | 'concluded'>,
+  input: Pick<
+    Input,
+    'legislature' | 'number' | 'type' | 'date_from' | 'date_to' | 'addressee' | 'concluded'
+  >,
   member?: MemberId,
 ) {
   const cam = chamber === 'camera';
@@ -112,6 +115,7 @@ function criteria(
     `${actPattern[chamber]} ; ${cam ? 'dc:identifier ?number . OPTIONAL { ?act ocd:startDate ?day }' : 'osr:numero ?number . OPTIONAL { ?act osr:dataPresentazione ?day }'}`,
   ];
   if (input.legislature !== undefined) clauses.push(legislatureFilter(chamber, input.legislature));
+  if (input.number) clauses.push(`FILTER(STR(?number)=${rdfLiteral(input.number)})`);
   if (input.type) clauses.push(typeFilter(input.type));
   if (input.date_from)
     clauses.push(

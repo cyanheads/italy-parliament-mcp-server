@@ -4,7 +4,10 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
 import { searchQuestionsTool } from '@/mcp-server/tools/definitions/search-questions.tool.js';
+import { parseMemberId } from '@/services/parliament/identifiers.js';
+import { countSignedQuestions } from '@/services/parliament/questions.js';
 import { senateGetUrlLength, senateGetUrlMaxBytes } from '@/services/parliament/sparql-client.js';
+import { cameraGatewayRefusals } from './camera-gateway-guard.js';
 import {
   camera,
   continuation,
@@ -734,4 +737,565 @@ it('batches long Senate oversight-act IDs within the 1,900-byte GET URL budget',
   expect(result.items).toHaveLength(12);
   const signerCalls = requests.filter(({ query }) => query.includes('SELECT DISTINCT ?act ?sig'));
   expect(signerCalls.length).toBeGreaterThanOrEqual(2);
+});
+
+it('characterizes countSignedQuestions without any printed-number filter', async () => {
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(query).not.toContain('STR(?number)=');
+    if (chamber === 'camera') {
+      expect(cameraGatewayRefusals(query)).toEqual([]);
+      expect(query).toContain('SUM(1)');
+      return [{ term: uri(`${camera}legislatura.rdf/repubblica_18`), count: literal('3') }];
+    }
+    expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+    expect(query).toContain('COUNT(DISTINCT ?act)');
+    return [{ count: literal('2') }];
+  });
+  const cameraMember = parseMemberId('camera:309901');
+  const senateMember = parseMemberId('senato:39901');
+  const total = await countSignedQuestions(
+    {
+      requested: cameraMember,
+      camera: cameraMember,
+      senato: senateMember,
+      notices: [],
+    },
+    18,
+    new AbortController().signal,
+  );
+  expect(total).toBe(5);
+  expect(requests).toHaveLength(2);
+});
+
+it('filters oversight acts by exact printed number on Camera, Senate, and both chambers', async () => {
+  const cameraAct = `${camera}aic.rdf/aic2_19100_19`;
+  const senateAct = `${senate}sindacatoispettivo/193821`;
+  const cameraLink = 'https://aic.camera.it/aic/scheda.html?numero=2-19100&ramo=C';
+  const senateLink = 'https://www.senato.it/japp/bgt/showdoc/19/Sindisp/0/193821/index.html';
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'camera') expect(cameraGatewayRefusals(query)).toEqual([]);
+    else expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+
+    if (query.includes('SELECT DISTINCT ?act ?number')) {
+      if (chamber === 'camera' && query.includes('FILTER(STR(?number)="2/19100")')) {
+        return [
+          {
+            act: uri(cameraAct),
+            number: literal('2/19100'),
+            kind: literal('INTERPELLANZA'),
+            term: uri(`${camera}legislatura.rdf/repubblica_19`),
+            day: literal('20260615'),
+          },
+        ];
+      }
+      if (chamber === 'senato' && query.includes('FILTER(STR(?number)="4-03821")')) {
+        return [
+          {
+            act: uri(senateAct),
+            number: literal('4-03821'),
+            kind: literal('Interrogazione'),
+            term: literal('19'),
+            day: literal('2026-06-14'),
+          },
+        ];
+      }
+      return [];
+    }
+    if (chamber === 'camera' && query.includes(`<${cameraAct}>`)) {
+      if (query.includes('SELECT DISTINCT ?act ?title'))
+        return [
+          { act: uri(cameraAct), title: literal('Infrastrutture ferroviarie') },
+          { act: uri(cameraAct), relation: uri(cameraLink) },
+          { act: uri(cameraAct), done: literal('1') },
+          { act: uri(cameraAct), creator: literal('Elena Conti (Gruppo A)') },
+        ];
+      if (query.includes('SELECT DISTINCT ?act ?p ?person'))
+        return [
+          {
+            act: uri(cameraAct),
+            p: uri(`${camera}primo_firmatario`),
+            person: uri(`${camera}deputato.rdf/d301558_19`),
+            first: literal('Elena'),
+            last: literal('Conti'),
+          },
+        ];
+      if (query.includes('SELECT DISTINCT ?act ?office'))
+        return [
+          {
+            act: uri(cameraAct),
+            office: uri(`${camera}organoGoverno.rdf/og19_2`),
+            name: literal('Ministero delle infrastrutture'),
+          },
+        ];
+    }
+    if (chamber === 'senato' && query.includes(`<${senateAct}>`)) {
+      if (query.includes('SELECT DISTINCT ?act ?p ?value'))
+        return [
+          {
+            act: uri(senateAct),
+            p: uri('http://www.w3.org/2000/01/rdf-schema#label'),
+            value: literal('Tutela costiera'),
+          },
+          { act: uri(senateAct), p: uri(`${senate}osr/esito`), value: literal('Risposta scritta') },
+          { act: uri(senateAct), p: uri(`${senate}osr/URLTesto`), value: uri(senateLink) },
+        ];
+      if (query.includes('SELECT DISTINCT ?act ?sig'))
+        return [
+          {
+            act: uri(senateAct),
+            sig: uri(`${senate}iniziativa/INIZ-SINDISP-193821-1`),
+            person: uri(`${senate}senatore/32600`),
+            name: literal('Marco Verdi'),
+          },
+        ];
+    }
+    return [];
+  });
+
+  // Camera exact match with surrounding whitespace trimmed
+  const camResult = await runToolContract(searchQuestionsTool, {
+    chamber: 'camera',
+    legislature: 19,
+    number: '  2/19100  ',
+  });
+  expect(expectParity(camResult)).toMatchObject({
+    legislature_applied: 19,
+    items: [
+      {
+        key: 'camera:aic2_19100_19',
+        chamber: 'camera',
+        number: '2/19100',
+        type: 'INTERPELLANZA',
+        date: '2026-06-15',
+        title: 'Infrastrutture ferroviarie',
+        concluded: true,
+        first_signatory: {
+          member_id: 'camera:301558',
+          name: 'Elena Conti',
+          published_group: 'Gruppo A',
+        },
+        co_signer_count: 0,
+        addressees: [{ key: 'camera:og19_2', name: 'Ministero delle infrastrutture' }],
+        texts: [{ url: cameraLink }],
+      },
+    ],
+    next_cursor: null,
+    notices: [],
+    sources: [{ chamber: 'camera' }],
+  });
+  expect(requests).toHaveLength(4);
+
+  // Senate exact match
+  const senResult = await runToolContract(searchQuestionsTool, {
+    chamber: 'senato',
+    legislature: 19,
+    number: '4-03821',
+  });
+  expect(expectParity(senResult)).toMatchObject({
+    legislature_applied: 19,
+    items: [
+      {
+        key: 'senato:193821',
+        chamber: 'senato',
+        number: '4-03821',
+        type: 'Interrogazione',
+        date: '2026-06-14',
+        title: 'Tutela costiera',
+        outcome: 'Risposta scritta',
+        first_signatory: { member_id: 'senato:32600', name: 'Marco Verdi' },
+        co_signer_count: 0,
+        texts: [{ url: senateLink }],
+      },
+    ],
+    next_cursor: null,
+    notices: [],
+    sources: [{ chamber: 'senato' }],
+  });
+  expect(requests).toHaveLength(7);
+
+  // Both chambers: queries both with no chamber-exclusion notice and lists both in sources
+  const bothResult = await runToolContract(searchQuestionsTool, {
+    chamber: 'both',
+    legislature: 19,
+    number: '4-03821',
+  });
+  expect(expectParity(bothResult)).toMatchObject({
+    legislature_applied: 19,
+    items: [{ key: 'senato:193821', chamber: 'senato', number: '4-03821' }],
+    next_cursor: null,
+    notices: [],
+    sources: [{ chamber: 'camera' }, { chamber: 'senato' }],
+  });
+  const cameraBothRoots = requests.filter(
+    ({ chamber, query }) =>
+      chamber === 'camera' &&
+      query.includes('SELECT DISTINCT ?act ?number') &&
+      query.includes('FILTER(STR(?number)="4-03821")'),
+  );
+  expect(cameraBothRoots).toHaveLength(1);
+});
+
+it('paginates number matches across legislatures when legislature is omitted and enforces cursor binding', async () => {
+  const act19 = `${senate}sindacatoispettivo/190100`;
+  const act18 = `${camera}aic.rdf/aic4_00100_18`;
+  const act17 = `${senate}sindacatoispettivo/170100`;
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'camera') expect(cameraGatewayRefusals(query)).toEqual([]);
+    else expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+
+    if (query.includes('SELECT DISTINCT ?act ?number')) {
+      expect(query).toContain('FILTER(STR(?number)="4-00100")');
+      expect(query).not.toContain('FILTER(?term=');
+      if (chamber === 'senato') {
+        if (query.includes('STR(?day)<"2020-05-01"')) return [];
+        if (query.includes('STR(?day)<"2024-03-10"'))
+          return [
+            {
+              act: uri(act17),
+              number: literal('4-00100'),
+              kind: literal('Interrogazione'),
+              term: literal('17'),
+              day: literal('2016-02-01'),
+            },
+          ];
+        return [
+          {
+            act: uri(act19),
+            number: literal('4-00100'),
+            kind: literal('Interrogazione'),
+            term: literal('19'),
+            day: literal('2024-03-10'),
+          },
+          {
+            act: uri(act17),
+            number: literal('4-00100'),
+            kind: literal('Interrogazione'),
+            term: literal('17'),
+            day: literal('2016-02-01'),
+          },
+        ];
+      }
+      if (query.includes('?dayKey<"20200501"')) return [];
+      return [
+        {
+          act: uri(act18),
+          number: literal('4-00100'),
+          kind: literal('INTERROGAZIONE'),
+          term: uri(`${camera}legislatura.rdf/repubblica_18`),
+          day: literal('20200501'),
+        },
+      ];
+    }
+    if (chamber === 'senato' && query.includes('SELECT DISTINCT ?act ?p ?value')) {
+      return [act19, act17]
+        .filter((id) => query.includes(`<${id}>`))
+        .map((id) => ({
+          act: uri(id),
+          p: uri('http://www.w3.org/2000/01/rdf-schema#label'),
+          value: literal(`Titolo ${id.split('/').at(-1)}`),
+        }));
+    }
+    if (chamber === 'camera' && query.includes('SELECT DISTINCT ?act ?title')) {
+      return [{ act: uri(act18), title: literal('Titolo camera 18') }];
+    }
+    return [];
+  });
+
+  const baseInput = { number: '4-00100', limit: 2 } as const;
+  const first = expectParity(await runToolContract(searchQuestionsTool, baseInput));
+  expect(first).not.toHaveProperty('legislature_applied');
+  expect(first).toMatchObject({
+    items: [
+      { key: 'senato:190100', legislature: 19, number: '4-00100', date: '2024-03-10' },
+      { key: 'camera:aic4_00100_18', legislature: 18, number: '4-00100', date: '2020-05-01' },
+    ],
+    next_cursor: expect.any(String),
+    notices: [],
+    sources: [{ chamber: 'camera' }, { chamber: 'senato' }],
+  });
+
+  const cursor = continuation(first);
+  const beforeMismatch = requests.length;
+
+  // Mismatched number or omitted number rejects cursor before any SPARQL call
+  for (const mismatched of [
+    { ...baseInput, number: '4-00101', cursor },
+    { limit: 2, cursor },
+  ]) {
+    const rejected = await runToolContract(searchQuestionsTool, mismatched);
+    expect(rejected.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(resultText(rejected)).toContain('next_cursor');
+  }
+  expect(requests).toHaveLength(beforeMismatch);
+
+  // Valid continuation with trimmed equivalent number fetches the remaining term
+  const second = expectParity(
+    await runToolContract(searchQuestionsTool, { number: ' 4-00100 ', limit: 2, cursor }),
+  );
+  expect(second).not.toHaveProperty('legislature_applied');
+  expect(second).toMatchObject({
+    items: [{ key: 'senato:170100', legislature: 17, number: '4-00100', date: '2016-02-01' }],
+    next_cursor: null,
+    notices: [],
+    sources: [{ chamber: 'camera' }, { chamber: 'senato' }],
+  });
+});
+
+it('combines number with all selectors, keeps typeCoverage unaffected, and stays within gateway and URL budgets', async () => {
+  const camAct = `${camera}aic.rdf/aic5_00447_19`;
+  const senAct = `${senate}sindacatoispettivo/194470`;
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'camera') expect(cameraGatewayRefusals(query)).toEqual([]);
+    else expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+
+    if (query.includes('SELECT ?act ')) {
+      expect(query).not.toContain('?number');
+      return chamber === 'camera' ? [{ act: uri(camAct) }] : [];
+    }
+    if (query.includes('SELECT DISTINCT ?act ?number')) {
+      if (chamber === 'camera' && query.includes('FILTER(STR(?number)="5/00447")')) {
+        expect(query).toContain('LCASE(STR(?kind))="interpellanza"');
+        expect(query).toContain('FILTER(STR(?day)>="20260101")');
+        expect(query).toContain('FILTER(STR(?day)<="20261231")');
+        expect(query).toContain('FILTER(STR(?done)="1")');
+        expect(query).toContain('organoGoverno.rdf/og19_7');
+        expect(query).toContain('deputato.rdf/d301558_');
+        return [
+          {
+            act: uri(camAct),
+            number: literal('5/00447'),
+            kind: literal('INTERPELLANZA'),
+            term: uri(`${camera}legislatura.rdf/repubblica_19`),
+            day: literal('20260510'),
+          },
+        ];
+      }
+      if (chamber === 'senato' && query.includes('FILTER(STR(?number)="4-04470")')) {
+        expect(query).toContain('LCASE(STR(?kind))="interrogazione"');
+        expect(query).toContain('FILTER(STR(?day)>="2026-01-01")');
+        expect(query).toContain('FILTER(STR(?day)<="2026-12-31")');
+        expect(query).toContain('senatore/32600');
+        return [
+          {
+            act: uri(senAct),
+            number: literal('4-04470'),
+            kind: literal('Interrogazione'),
+            term: literal('19'),
+            day: literal('2026-05-11'),
+          },
+        ];
+      }
+    }
+    return [];
+  });
+
+  // Camera with all selectors combined
+  const camCombined = expectParity(
+    await runToolContract(searchQuestionsTool, {
+      chamber: 'camera',
+      legislature: 19,
+      number: '5/00447',
+      type: 'Interpellanza',
+      member_id: 'camera:301558',
+      date_from: '2026-01-01',
+      date_to: '2026-12-31',
+      addressee: 'camera:og19_7',
+      concluded: true,
+    }),
+  );
+  expect(camCombined).toMatchObject({
+    items: [{ key: 'camera:aic5_00447_19', number: '5/00447' }],
+    next_cursor: null,
+  });
+
+  // Senate with all Senate-supported selectors combined
+  const senCombined = expectParity(
+    await runToolContract(searchQuestionsTool, {
+      chamber: 'senato',
+      legislature: 19,
+      number: '4-04470',
+      type: 'Interrogazione',
+      member_id: 'senato:32600',
+      date_from: '2026-01-01',
+      date_to: '2026-12-31',
+    }),
+  );
+  expect(senCombined).toMatchObject({
+    items: [{ key: 'senato:194470', number: '4-04470' }],
+    next_cursor: null,
+  });
+
+  // Empty number search on both chambers with type still runs typeCoverage without ?number
+  const emptyWithCoverage = expectParity(
+    await runToolContract(searchQuestionsTool, {
+      chamber: 'both',
+      legislature: 19,
+      number: '9/99999',
+      type: 'risoluzione in assemblea',
+    }),
+  );
+  expect(emptyWithCoverage).toMatchObject({
+    items: [],
+    next_cursor: null,
+    notices: [
+      {
+        code: 'question_coverage',
+        message: expect.stringMatching(/Senate.*risoluzione in assemblea/u),
+      },
+      { code: 'empty_results', reference_topic: 'question_types' },
+    ],
+  });
+  expect(requests.filter(({ query }) => query.includes('SELECT ?act '))).toHaveLength(2);
+
+  // Explicit Senate search with number + concluded still fails invalid_selector with zero calls
+  const beforeInvalid = requests.length;
+  const senateConcluded = await runToolContract(searchQuestionsTool, {
+    chamber: 'senato',
+    legislature: 19,
+    number: '4-04470',
+    concluded: true,
+  });
+  expect(senateConcluded.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_selector' } },
+  });
+  expect(requests).toHaveLength(beforeInvalid);
+
+  // Both-chamber search with number + addressee restricts to Camera with question_coverage notice
+  const beforeBothAddressee = requests.length;
+  const bothAddressee = expectParity(
+    await runToolContract(searchQuestionsTool, {
+      chamber: 'both',
+      legislature: 19,
+      number: '5/00448',
+      addressee: 'camera:og19_7',
+    }),
+  );
+  expect(bothAddressee).toMatchObject({
+    items: [],
+    sources: [{ chamber: 'camera' }],
+    notices: [
+      { code: 'question_coverage', message: expect.stringContaining('addressee') },
+      { code: 'empty_results', reference_topic: 'question_types' },
+    ],
+  });
+  expect(requests.slice(beforeBothAddressee)).toHaveLength(1);
+  expect(requests[beforeBothAddressee]?.query).toContain('FILTER(STR(?number)="5/00448")');
+  expect(requests[beforeBothAddressee]?.query).toContain('organoGoverno.rdf/og19_7');
+});
+
+it('treats blank number as omitted with blank_filter_ignored and keeps cursor compatibility', async () => {
+  const act1 = `${camera}aic.rdf/aic2_08101_19`;
+  const act2 = `${camera}aic.rdf/aic2_08100_19`;
+  const requests = installSparqlFixture((query, chamber) => {
+    expect(chamber).toBe('camera');
+    expect(cameraGatewayRefusals(query)).toEqual([]);
+    if (!query.includes('SELECT DISTINCT ?act ?number')) return [];
+    expect(query).not.toContain('STR(?number)=');
+    const rows = query.includes(`?actKey<"${act1}"`)
+      ? [{ act: uri(act2), number: literal('2/08100') }]
+      : [
+          { act: uri(act1), number: literal('2/08101') },
+          { act: uri(act2), number: literal('2/08100') },
+        ];
+    return rows.map((row) => ({
+      ...row,
+      kind: literal('INTERPELLANZA'),
+      term: uri(`${camera}legislatura.rdf/repubblica_19`),
+      day: literal('20260401'),
+    }));
+  });
+
+  const baseInput = {
+    chamber: 'camera',
+    legislature: 19,
+    date_from: '2026-04-01',
+    date_to: '2026-04-01',
+    limit: 1,
+  } as const;
+  const withBlank = expectParity(
+    await runToolContract(searchQuestionsTool, { ...baseInput, number: '   ' }),
+  );
+  expect(withBlank).toMatchObject({
+    items: [{ key: 'camera:aic2_08101_19', number: '2/08101' }],
+    notices: [{ code: 'blank_filter_ignored', message: 'Ignored blank filters: number.' }],
+    next_cursor: expect.any(String),
+  });
+
+  // Cursor created with blank number continues cleanly when number is omitted
+  const cursorFromBlank = continuation(withBlank);
+  const nextOmitted = expectParity(
+    await runToolContract(searchQuestionsTool, { ...baseInput, cursor: cursorFromBlank }),
+  );
+  expect(nextOmitted).toMatchObject({
+    items: [{ key: 'camera:aic2_08100_19', number: '2/08100' }],
+    notices: [],
+    next_cursor: null,
+  });
+
+  // Cursor created with omitted number continues cleanly when number is blank
+  const withOmitted = expectParity(await runToolContract(searchQuestionsTool, baseInput));
+  const cursorFromOmitted = continuation(withOmitted);
+  const nextBlank = expectParity(
+    await runToolContract(searchQuestionsTool, {
+      ...baseInput,
+      number: '',
+      cursor: cursorFromOmitted,
+    }),
+  );
+  expect(nextBlank).toMatchObject({
+    items: [{ key: 'camera:aic2_08100_19', number: '2/08100' }],
+    notices: [{ code: 'blank_filter_ignored', message: 'Ignored blank filters: number.' }],
+    next_cursor: null,
+  });
+
+  // Cursor created with omitted/blank number is rejected when reused with a non-blank number
+  const beforeReject = requests.length;
+  const rejected = await runToolContract(searchQuestionsTool, {
+    ...baseInput,
+    number: '2/08101',
+    cursor: cursorFromOmitted,
+  });
+  expect(rejected.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_cursor' } },
+  });
+  expect(requests).toHaveLength(beforeReject);
+});
+
+it('escapes special characters in number as a SPARQL string literal and rejects non-string input', async () => {
+  const requests = installSparqlFixture((query, chamber) => {
+    if (chamber === 'camera') expect(cameraGatewayRefusals(query)).toEqual([]);
+    else expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
+    expect(query).toContain('FILTER(STR(?number)="4-\\"03821\\\\x")');
+    return [];
+  });
+  const empty = expectParity(
+    await runToolContract(searchQuestionsTool, {
+      chamber: 'camera',
+      legislature: 19,
+      number: '4-"03821\\x',
+    }),
+  );
+  expect(empty).toMatchObject({
+    items: [],
+    next_cursor: null,
+    notices: [{ code: 'empty_results', reference_topic: 'question_types' }],
+  });
+  expect(requests).toHaveLength(1);
+
+  const invalid = await runToolContract(searchQuestionsTool, {
+    number: ['4-03821'] as unknown as string,
+  });
+  expect(invalid).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      },
+    },
+  });
+  expect(resultText(invalid)).toContain('number');
+  expect(requests).toHaveLength(1);
 });

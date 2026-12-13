@@ -340,6 +340,14 @@ export const bundledReference = {
     },
     {
       tool: 'itparl_search_questions',
+      field: 'number',
+      match_mode: 'exact',
+      example: '4-03821',
+      detail:
+        'Match the exact published act number, preserving leading zeroes and chamber punctuation (for example 2/19100 on Camera or 4-03821 on Senate).',
+    },
+    {
+      tool: 'itparl_search_questions',
       field: 'type',
       match_mode: 'exact',
       example: 'INTERPELLANZA',
