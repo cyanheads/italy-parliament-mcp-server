@@ -1,6 +1,6 @@
 # italy-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 09:04:50
+Generated on: 2026-12-16 07:28:42
 
 ```text
 italy-parliament-mcp-server/
@@ -182,6 +182,7 @@ italy-parliament-mcp-server/
 │   │       ├── reference.ts
 │   │       ├── result-format.ts
 │   │       ├── senate-bills.ts
+│   │       ├── signatories.ts
 │   │       ├── sparql-client.ts
 │   │       ├── sparql-literal.ts
 │   │       ├── upstream-fetch.ts
@@ -241,6 +242,7 @@ italy-parliament-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

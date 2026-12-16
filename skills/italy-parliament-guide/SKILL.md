@@ -4,7 +4,7 @@ description: Trace an Italian bill across chambers, find who voted or spoke, or 
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -35,7 +35,7 @@ When reporting a vote split, distinguish the whole-vote tally from counts and gr
 
 ## Research oversight and debates
 
-Start with a member ID, bill phase key, or exact published oversight act `number`. For oversight acts, confirm the published type and look up the signatory or act `number` (preserving punctuation and leading zeroes) through `itparl_search_questions`. Recipient or completion filters restrict a both-chamber search to Camera. In `itparl_search_debates`, title and sitting-key filters have the same effect; `speaker_id` is not crosswalked, so match it to the searched chamber and do not pair a Senate `speaker_id` with `query` or `sitting_key`. Run Senate searches separately with filters Senate supports when the task needs both chambers.
+Start with a member ID, bill phase key, or exact published oversight act `number`. For oversight acts, confirm the published type and look up the signatory or act `number` (preserving punctuation and leading zeroes) through `itparl_search_questions`. Camera matches `2/00001` and the printed `2-00001`. A hyphenated number such as `4-03821` can match an act in each chamber, so set `chamber` when the citation names one. Recipient or completion filters restrict a both-chamber search to Camera. In `itparl_search_debates`, title and sitting-key filters have the same effect; `speaker_id` is not crosswalked, so match it to the searched chamber and do not pair a Senate `speaker_id` with `query` or `sitting_key`. Run Senate searches separately with filters Senate supports when the task needs both chambers.
 
 A Camera debate hit is a discussion. To attribute interventions to one deputy, pass their Camera `speaker_id` with `speakers: "matched"`. The default returns all identified speakers. A Senate debate hit is one intervention. For attribution, follow the speaker’s transcript link when available or consult the published sitting documents. Keep the units separate when counting hits.
 
