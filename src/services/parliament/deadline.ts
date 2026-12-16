@@ -13,8 +13,9 @@ interface DeadlineExpiry {
 
 /**
  * Run `read` with a signal that also aborts after `budgetMs`. When the deadline expires and the
- * caller has not cancelled, fail upstream_timeout naming the chamber being read; a read spanning
- * both chambers at expiry names none. Caller cancellation and earlier failures propagate unchanged.
+ * caller has not cancelled, fail upstream_timeout naming the chamber whose interrupted request
+ * surfaced, which is either one when both were being read. Caller cancellation and earlier failures
+ * propagate unchanged.
  */
 export async function withinDeadline<T>(
   signal: AbortSignal,

@@ -47,6 +47,7 @@ import {
   searchSenateBills,
   senateSignedBills,
 } from './senate-bills.js';
+import { mergeSignatories } from './signatories.js';
 import {
   type Chamber,
   chamberSchema,
@@ -569,11 +570,19 @@ export async function lookupBill(
   };
 }
 
+/** What a bill's details report to the vote read running beside them. */
+interface DetailsProgress {
+  /** Camera details degraded, so no Camera vote is wanted either. */
+  cameraLost: () => void;
+  /** A request that joins the chamber's queue from now on goes out behind its detail reads. */
+  detailsAhead: (chamber: Chamber) => void;
+}
+
 /** Hydrate both publishers' records for every applicable phase. */
 async function hydrateBill(
   identity: BillIdentity,
   signal: AbortSignal,
-  options: { canDegradeCamera: boolean; skipCameraDetails: boolean },
+  options: { canDegradeCamera: boolean; skipCameraDetails: boolean; progress?: DetailsProgress },
 ) {
   const { phases, legislature, iter_id } = identity;
   const sources = [...identity.sources];
@@ -592,26 +601,33 @@ async function hydrateBill(
       const cameras = iter_id
         ? await readCameraBills(cameraKeys, cameraSignal)
         : new Map(phases.map((phase) => [phase.uri, phase]));
-      return { details: await hydrateCameraBills([...cameras.values()], cameraSignal) };
+      const details = hydrateCameraBills([...cameras.values()], cameraSignal);
+      options.progress?.detailsAhead('camera');
+      return { details: await details };
     } catch (error) {
       const reason =
         options.canDegradeCamera && !cameraAbort.signal.aborted
           ? cameraFailureReason(error, signal)
           : undefined;
+      if (reason) options.progress?.cameraLost();
       cameraAbort.abort();
       if (!reason) throw error;
       return {
         details: new Map<string, BillPhase>(),
         omitted: { code: 'partial_source_coverage', chamber: 'camera', reason },
       };
+    } finally {
+      options.progress?.detailsAhead('camera');
     }
   };
   const [senateDetails, cameraResult] = await Promise.all([
     iter_id
-      ? hydrateSenateBills(phases, signal).catch((error) => {
-          cameraAbort.abort();
-          throw error;
-        })
+      ? hydrateSenateBills(phases, signal)
+          .catch((error) => {
+            cameraAbort.abort();
+            throw error;
+          })
+          .finally(() => options.progress?.detailsAhead('senato'))
       : new Map<string, BillPhase>(),
     readCameraDetails(),
   ]);
@@ -651,7 +667,7 @@ async function hydrateBill(
       title: local.title,
       ...(local.page_url && { page_url: local.page_url }),
       texts: uniqueRecords([...(indexed.texts ?? []), ...(local.texts ?? [])]),
-      signatories: uniqueRecords([...(indexed.signatories ?? []), ...(local.signatories ?? [])]),
+      signatories: mergeSignatories(indexed.signatories ?? [], local.signatories ?? []),
       /**
        * The Senate index names a Camera phase's rapporteurs only by label (`On. <name>`), copies
        * of Camera's own appointments: the Camera record wins when it lists any, so no appointment
@@ -778,28 +794,55 @@ async function readBill(
       ...options,
       ...(bill.termSourceMissing && { termSourceMissing: bill.termSourceMissing }),
     };
-    const [hydrated, { covered, ...votes }] =
-      canDegradeCameraDetails && hasCameraLookup
-        ? await (async () => {
-            const detail = await hydrateBill(bill, signal, {
-              canDegradeCamera: true,
-              skipCameraDetails: false,
-            });
-            const foundVotes = await findBillVotes(
-              bill,
-              {
-                ...voteOptions,
-                ...(detail.cameraOmitted && { cameraDetailsOmitted: detail.cameraOmitted }),
-              },
-              signal,
-            );
-            return [detail, foundVotes] as const;
-          })()
-        : await Promise.all([
-            hydrateBill(bill, signal, { canDegradeCamera: false, skipCameraDetails }),
-            findBillVotes(bill, voteOptions, signal),
-          ]);
-    const { cameraOmitted: _omitted, ...details } = hydrated;
+    const canDegradeCamera = canDegradeCameraDetails && hasCameraLookup;
+    /**
+     * Details and votes load together, and a failure of either stops the other. When Camera details
+     * degrade, the votes read beside them are dropped and read again without Camera, so they match
+     * the notice and never wait for a Camera that has stopped answering.
+     *
+     * Each chamber answers two requests at a time and a request's deadline includes its wait, so
+     * votes sent first could time the details out. They queue behind the chamber's details, except
+     * the first Camera roots read: it goes out beside the act lookup and leaves the details a slot.
+     */
+    const pair = new AbortController();
+    const cameraLost = new AbortController();
+    const pairSignal = AbortSignal.any([signal, pair.signal]);
+    const ahead = {
+      camera: Promise.withResolvers<void>(),
+      senato: Promise.withResolvers<void>(),
+    };
+    const [{ cameraOmitted, ...details }, pairedVotes] = await Promise.all([
+      hydrateBill(bill, pairSignal, {
+        canDegradeCamera,
+        skipCameraDetails,
+        progress: {
+          cameraLost: () => cameraLost.abort(),
+          detailsAhead: (chamber) => ahead[chamber].resolve(),
+        },
+      }),
+      findBillVotes(
+        bill,
+        {
+          ...voteOptions,
+          ...(canDegradeCamera && {
+            hold: (chamber, read) =>
+              chamber === 'camera' && read === 'roots' ? undefined : ahead[chamber].promise,
+          }),
+        },
+        AbortSignal.any([pairSignal, cameraLost.signal]),
+      ).catch((error) => {
+        if (cameraLost.signal.aborted && !pairSignal.aborted) return;
+        throw error;
+      }),
+    ]).finally(() => pair.abort());
+    const { covered, ...votes } =
+      pairedVotes && !cameraOmitted
+        ? pairedVotes
+        : await findBillVotes(
+            bill,
+            { ...voteOptions, ...(cameraOmitted && { cameraDetailsOmitted: cameraOmitted }) },
+            signal,
+          );
     return {
       ...details,
       ...votes,

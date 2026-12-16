@@ -26,6 +26,7 @@ import {
   type MemberId,
   parseBillKey,
 } from './identifiers.js';
+import { nameKey } from './signatories.js';
 import { encodePublishedLinkSpaces, select } from './sparql-client.js';
 import { rdfLiteral, textIndexExpression } from './sparql-literal.js';
 
@@ -337,18 +338,15 @@ export async function hydrateCameraBills(phases: readonly BillPhase[], signal: A
           },
         ];
       });
+      const signatureKey = (signature: { name: string; first_signatory: boolean }) =>
+        `${signature.first_signatory} ${nameKey(signature.name)}`;
+      const matchedKeys = new Set(matchedSignatures.map(signatureKey));
       const signatories = uniqueRecords([
         ...matchedSignatures,
         ...rowsOf(printed).flatMap((row) => {
           const name = textField(row, 'name');
           const first_signatory = row.role?.value === 'http://purl.org/dc/elements/1.1/creator';
-          const normalize = (value: string) => value.toLowerCase().split(/\s+/u).sort().join(' ');
-          return name &&
-            !matchedSignatures.some(
-              (signature) =>
-                signature.first_signatory === first_signatory &&
-                normalize(signature.name) === normalize(name),
-            )
+          return name && !matchedKeys.has(signatureKey({ name, first_signatory }))
             ? [{ name, first_signatory }]
             : [];
         }),

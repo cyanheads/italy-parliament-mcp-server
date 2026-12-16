@@ -61,12 +61,21 @@ interface Upstream {
   answer?: (query: string, chamber: Chamber) => Row[] | undefined;
   /** A Camera act answering the Camera fallback lookup. */
   cameraAct?: string;
+  /** Hold a request's answer until the returned promise settles. */
+  delay?: (query: string, chamber: Chamber) => Promise<void> | undefined;
   /** Requests the endpoint answers with this response instead of the fixture data. */
   fail?: (query: string, chamber: Chamber) => Response | undefined;
   /** Requests that never answer until their transport signal aborts. */
   stall?: (query: string, chamber: Chamber) => boolean;
   /** Row offset a faulty endpoint reads for a requested continuation OFFSET. */
   window?: (offset: number) => number;
+}
+
+interface UpstreamRequest {
+  /** A stalled request whose transport signal aborted. */
+  aborted: boolean;
+  chamber: Chamber;
+  query: string;
 }
 
 function gatewayRefusal(status: number) {
@@ -142,7 +151,7 @@ function collectionPage(query: string, rows: readonly Row[], upstream: Upstream)
  * fallback act unless the test answers a request itself.
  */
 function installSenateFake(bill: Bill, collections: Collections, upstream: Upstream = {}) {
-  const requests: { query: string; chamber: Chamber }[] = [];
+  const requests: UpstreamRequest[] = [];
   const fixtureRows = (query: string, chamber: Chamber): Row[] | Response => {
     if (chamber === 'senato') {
       if (query.includes(' AS ?sort)'))
@@ -171,19 +180,31 @@ function installSenateFake(bill: Bill, collections: Collections, upstream: Upstr
         ? init.body
         : endpoint.searchParams
       ).get('query') ?? '';
-    requests.push({ query, chamber });
+    const request: UpstreamRequest = { query, chamber, aborted: false };
+    requests.push(request);
     if (upstream.stall?.(query, chamber)) {
       return new Promise<Response>((resolve, reject) => {
-        init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        init.signal?.addEventListener(
+          'abort',
+          () => {
+            request.aborted = true;
+            reject(init.signal?.reason);
+          },
+          { once: true },
+        );
         parked.add(resolve);
       });
     }
-    const failure = upstream.fail?.(query, chamber);
-    if (failure) return Promise.resolve(failure);
-    const reply = upstream.answer?.(query, chamber) ?? fixtureRows(query, chamber);
-    if (reply instanceof Response) return Promise.resolve(reply);
-    const vars = [...new Set(reply.flatMap((row) => Object.keys(row)))];
-    return Promise.resolve(Response.json({ head: { vars }, results: { bindings: reply } }));
+    const respond = () => {
+      const failure = upstream.fail?.(query, chamber);
+      if (failure) return failure;
+      const reply = upstream.answer?.(query, chamber) ?? fixtureRows(query, chamber);
+      if (reply instanceof Response) return reply;
+      const vars = [...new Set(reply.flatMap((row) => Object.keys(row)))];
+      return Response.json({ head: { vars }, results: { bindings: reply } });
+    };
+    const held = upstream.delay?.(query, chamber);
+    return held ? held.then(respond) : Promise.resolve(respond());
   });
   return requests;
 }
@@ -797,6 +818,230 @@ describe('Senate-index rapporteurs on Camera phases (#45)', () => {
   });
 });
 
+describe('signatories of a Camera phase both chambers publish (#52)', () => {
+  /** A Senate-index signature: a printed label, or a linked senator's own names. */
+  const labeled = (name: string, fields: Row = {}): Row => ({ n: literal(name), ...fields });
+  const senator = (id: string, given: string, family: string, fields: Row = {}): Row => ({
+    m: uri(`${senate}senatore/${id}`),
+    g: literal(given),
+    f: literal(family),
+    ...fields,
+  });
+  const first = { p: literal('1') };
+  /** A Camera signature linked to a person, and one printed only in dc:creator. */
+  const person = (id: string, given: string, family: string, fields: Row = {}): Row => ({
+    role: uri(`${camera}altro_firmatario`),
+    member: uri(`${camera}persona.rdf/p${id}`),
+    given: literal(given),
+    family: literal(family),
+    ...fields,
+  });
+  const lead = { role: uri(`${camera}primo_firmatario`) };
+  const printed = (name: string): Row => ({ role: uri(`${dc}creator`), name: literal(name) });
+
+  async function signatories(
+    number: number,
+    rows: { signatures: Row[]; persons?: Row[]; printed?: Row[] },
+  ) {
+    const house = ddl(60_000 + number);
+    const act = `${camera}attocamera.rdf/ac19_${number}`;
+    const rooted = (root: string, list: Row[] = []) =>
+      list.map((row) => ({ root: uri(root), ...row }));
+    installSenateFake(
+      {
+        iter: `${senate}iterDdl/${60_000 + number}`,
+        term: 19,
+        phases: [{ key: `C.${number}`, uri: house }],
+      },
+      { signatures: rooted(house, rows.signatures) },
+      {
+        cameraAct: act,
+        answer: (query, chamber) => {
+          if (chamber !== 'camera') return;
+          if (query.includes('?root ?role ?signer')) return rooted(act, rows.persons);
+          if (query.includes('dc:creator, dc:contributor')) return rooted(act, rows.printed);
+          return;
+        },
+      },
+    );
+    const result = expectParity(await runToolContract(getBillTool, { key: `19:C.${number}` }));
+    const [phase] = result.phases as { uri: string; signatories: { name: string }[] }[];
+    expect(phase?.uri).toBe(act);
+    return phase?.signatories.toSorted((a, b) => a.name.localeCompare(b.name, 'en'));
+  }
+
+  it('lists each minister of a government bill once, with the office and the Camera ID (19:C.3189)', async () => {
+    const ministers = [
+      {
+        label: "Ministro dell'istruzione e merito Giuseppe Valditara (Gov. Meloni-I)",
+        camera: ['300613', 'GIUSEPPE', 'VALDITARA', 'VALDITARA Giuseppe'],
+        flag: first,
+      },
+      {
+        label: "Ministro dell'università e ricerca Anna Maria Bernini (Gov. Meloni-I)",
+        camera: ['302841', 'ANNA MARIA', 'BERNINI', 'BERNINI Anna Maria'],
+        flag: first,
+      },
+      {
+        label:
+          'Ministro senza portafoglio per gli aff. europei, PNRR e politiche di coesione Tommaso Foti (Gov. Meloni-I)',
+        camera: ['50204', 'TOMMASO', 'FOTI', 'FOTI Tommaso'],
+      },
+      {
+        label:
+          'Ministro senza portafoglio per la pubblica amministrazione Paolo Zangrillo (Gov. Meloni-I)',
+        camera: ['307492', 'PAOLO', 'ZANGRILLO', 'ZANGRILLO Paolo'],
+      },
+      {
+        label: 'Pres. Consiglio  Giorgia Meloni (Gov. Meloni-I)',
+        camera: ['302103', 'GIORGIA', 'MELONI', 'MELONI Giorgia'],
+        flag: first,
+      },
+    ] as const;
+    const listed = await signatories(5201, {
+      signatures: ministers.map(({ label, ...rest }) =>
+        labeled(label, 'flag' in rest ? rest.flag : {}),
+      ),
+      persons: ministers.map(({ camera: [id, given, family] }) => person(id, given, family, lead)),
+      printed: ministers.map(({ camera: [, , , name] }) => printed(name)),
+    });
+    expect(listed).toEqual(
+      ministers
+        .map(({ label, camera: [id] }) => ({
+          name: label,
+          member_id: `camera:${id}`,
+          first_signatory: true,
+        }))
+        .toSorted((a, b) => a.name.localeCompare(b.name, 'en')),
+    );
+  });
+
+  it('lists a deputy once with the Camera record, keeping dates only the Senate index has', async () => {
+    const listed = await signatories(5202, {
+      signatures: [
+        labeled('On. Francesca La Marca', first),
+        labeled('On. Nicola Ciracì'),
+        labeled("On. Carlo Dell'Aringa"),
+        labeled('On. Lorenzo Guerini'),
+        labeled('On. Giuseppe Guerini'),
+        labeled('On. Antonello Soro', {
+          a: literal('2011-03-10 00:00:00.0'),
+          w: literal('2011-04-01 00:00:00.0'),
+        }),
+        labeled('On. Maria Iacono', { a: literal('2011-03-10 00:00:00.0') }),
+      ],
+      persons: [
+        person('1', 'FRANCESCA', 'LA MARCA', lead),
+        person('2', 'NICOLA', "CIRACI'"),
+        person('3', 'CARLO', 'DELL’ARINGA'),
+        person('4', 'LORENZO', 'GUERINI'),
+        person('5', 'GIUSEPPE', 'GUERINI'),
+        person('6', 'ANTONELLO', 'SORO'),
+        person('7', 'MARIA', 'IACONO', { added: literal('20110311') }),
+      ],
+    });
+    expect(listed).toEqual([
+      {
+        name: 'ANTONELLO SORO',
+        member_id: 'camera:6',
+        first_signatory: false,
+        added_on: '2011-03-10',
+        withdrawn_on: '2011-04-01',
+      },
+      { name: 'CARLO DELL’ARINGA', member_id: 'camera:3', first_signatory: false },
+      { name: 'FRANCESCA LA MARCA', member_id: 'camera:1', first_signatory: true },
+      { name: 'GIUSEPPE GUERINI', member_id: 'camera:5', first_signatory: false },
+      { name: 'LORENZO GUERINI', member_id: 'camera:4', first_signatory: false },
+      {
+        name: 'MARIA IACONO',
+        member_id: 'camera:7',
+        first_signatory: false,
+        added_on: '2011-03-11',
+      },
+      { name: "NICOLA CIRACI'", member_id: 'camera:2', first_signatory: false },
+    ]);
+  });
+
+  it('lists a linked deputy once when Camera prints the name with another accent or apostrophe', async () => {
+    const listed = await signatories(5209, {
+      signatures: [],
+      persons: [person('2', 'NICOLA', "CIRACI'"), person('3', 'CARLO', "DELL'ARINGA")],
+      printed: ['CIRACÌ Nicola', 'DELL’ARINGA Carlo', 'SORO Antonello'].map((name) => ({
+        ...printed(name),
+        role: uri(`${dc}contributor`),
+      })),
+    });
+    expect(listed).toEqual([
+      { name: "CARLO DELL'ARINGA", member_id: 'camera:3', first_signatory: false },
+      { name: "NICOLA CIRACI'", member_id: 'camera:2', first_signatory: false },
+      { name: 'SORO Antonello', first_signatory: false },
+    ]);
+  });
+
+  it('keeps the senator record on a transmitted phase and every senator only Camera prints', async () => {
+    const listed = await signatories(5203, {
+      signatures: [
+        senator('32645', 'Antonio', 'Iannone', first),
+        senator('29132', 'Bruno', 'Marton'),
+      ],
+      printed: ['IANNONE Antonio', 'MARTON Bruno', 'ALOISIO Vincenza'].map(printed),
+    });
+    expect(listed).toEqual([
+      { name: 'ALOISIO Vincenza', first_signatory: true },
+      { name: 'Antonio Iannone', member_id: 'senato:32645', first_signatory: true },
+      { name: 'Bruno Marton', member_id: 'senato:29132' },
+    ]);
+  });
+
+  it.each([
+    {
+      case: 'the given names differ',
+      number: 5204,
+      signatures: [senator('1', 'Vincenza', 'Rando'), labeled('On. Elly Schlein')],
+      persons: [person('308930', 'ELENA ETHEL', 'SCHLEIN')],
+      printed: ['RANDO Enza'],
+      names: ['ELENA ETHEL SCHLEIN', 'On. Elly Schlein', 'RANDO Enza', 'Vincenza Rando'],
+    },
+    {
+      case: 'two Camera signatories share the name',
+      number: 5205,
+      signatures: [labeled('On. Mario Rossi')],
+      persons: [person('1', 'MARIO', 'ROSSI', lead), person('2', 'MARIO', 'ROSSI')],
+      names: ['MARIO ROSSI', 'MARIO ROSSI', 'On. Mario Rossi'],
+    },
+    {
+      case: 'two Senate signatories share the name',
+      number: 5206,
+      signatures: [
+        labeled('On. Mario Rossi'),
+        labeled('On. Mario Rossi', { a: literal('2011-03-10 00:00:00.0') }),
+      ],
+      persons: [person('1', 'MARIO', 'ROSSI')],
+      names: ['MARIO ROSSI', 'On. Mario Rossi', 'On. Mario Rossi'],
+    },
+    {
+      case: 'each chamber links its own member ID',
+      number: 5207,
+      signatures: [senator('32645', 'Antonio', 'Iannone')],
+      persons: [person('307820', 'ANTONIO', 'IANNONE')],
+      names: ['Antonio Iannone', 'ANTONIO IANNONE'],
+    },
+    {
+      case: 'a deputy label only ends with the Camera name',
+      number: 5208,
+      signatures: [labeled('On. Anna Maria Rossi')],
+      persons: [person('1', 'MARIA', 'ROSSI')],
+      names: ['MARIA ROSSI', 'On. Anna Maria Rossi'],
+    },
+  ])('keeps every record when $case', async ({ number, names, printed: creators, ...rows }) => {
+    const listed = await signatories(number, {
+      ...rows,
+      ...(creators && { printed: creators.map(printed) }),
+    });
+    expect(listed?.map(({ name }) => name)).toEqual(names);
+  });
+});
+
 /** Two Senate final votes on one phase, newest first: keyset roots, labels, and bill links. */
 function senateFinalVotes(root: string, phase: string, id: number, term = 19) {
   const votes = [
@@ -862,6 +1107,13 @@ function billWithCameraPhase(senateNumber: number, cameraNumber: number) {
     cameraAct: `${camera}attocamera.rdf/ac19_${cameraNumber}`,
   };
 }
+
+/** Camera requests split into the bill's records and its votes. */
+const cameraRequestKinds = (requests: readonly UpstreamRequest[]) => {
+  const sent = requests.filter(({ chamber }) => chamber === 'camera');
+  const votes = sent.filter(({ query }) => isCameraVoteQuery(query, 'camera')).length;
+  return { details: sent.length - votes, votes };
+};
 
 const sourceChambers = (result: Record<string, unknown>) =>
   (result.sources as { chamber: string }[]).map(({ chamber }) => chamber);
@@ -1413,10 +1665,8 @@ describe('itparl_get_bill during a full Camera outage (#53)', () => {
       expect(result.notices).not.toContainEqual(
         expect.objectContaining({ code: 'camera_phase_unpublished' }),
       );
-      // Exactly one Camera detail lookup attempted; zero wasted Camera vote requests.
-      const cameraRequests = requests.filter(({ chamber }) => chamber === 'camera');
-      expect(cameraRequests).toHaveLength(1);
-      expect(cameraRequests.some(({ query }) => isCameraVoteQuery(query, 'camera'))).toBe(false);
+      // One Camera detail lookup and the vote request started beside it.
+      expect(cameraRequestKinds(requests)).toEqual({ details: 1, votes: 1 });
     },
   );
 
@@ -1454,7 +1704,7 @@ describe('itparl_get_bill during a full Camera outage (#53)', () => {
     );
     const partial = partialSourceNotices(result);
     expect(partial).toHaveLength(1);
-    expect(requests.filter(({ chamber }) => chamber === 'camera')).toHaveLength(1);
+    expect(cameraRequestKinds(requests)).toEqual({ details: 1, votes: 1 });
   });
 
   it('pins full Camera omission in all_votes continuations with zero Camera requests while down and after recovery', async () => {
@@ -1481,7 +1731,7 @@ describe('itparl_get_bill during a full Camera outage (#53)', () => {
       expect.objectContaining({ code: 'camera_phase_unpublished' }),
     );
     const cameraCountAfterPage1 = requests.filter(({ chamber }) => chamber === 'camera').length;
-    expect(cameraCountAfterPage1).toBe(1);
+    expect(cameraRequestKinds(requests)).toEqual({ details: 1, votes: 1 });
 
     // Page 2 while Camera is STILL down: zero Camera requests.
     const secondWhileDown = expectParity(
@@ -1659,7 +1909,12 @@ describe('itparl_get_bill during a full Camera outage (#53)', () => {
     expect(result.notices).not.toContainEqual(
       expect.objectContaining({ code: 'camera_phase_unpublished' }),
     );
-    expect(requests.some(({ query, chamber }) => isCameraVoteQuery(query, chamber))).toBe(false);
+    const degraded = requests.findIndex(({ query }) =>
+      query.includes('SELECT DISTINCT ?root ?link'),
+    );
+    expect(
+      requests.slice(degraded).some(({ query, chamber }) => isCameraVoteQuery(query, chamber)),
+    ).toBe(false);
     expect(abortedSiblings).toBeGreaterThanOrEqual(1);
   });
 
@@ -1826,4 +2081,267 @@ describe('itparl_get_bill during a full Camera outage (#53)', () => {
     expect(resultText(cancelled)).toContain('cancelled');
     expect(resultText(cancelled)).not.toContain('partial_source_coverage');
   });
+});
+
+describe('itparl_get_bill reads details and votes together (#61)', () => {
+  const unavailable = () =>
+    new Response('Unavailable', { status: 503, headers: { 'retry-after': '3600' } });
+  const templateError = () =>
+    new Response('Virtuoso 37000 Error SP030: SPARQL compiler, line 1: syntax error', {
+      status: 400,
+      headers: { 'content-type': 'text/plain' },
+    });
+  const isVoteRoots = (query: string) => query.includes('AS ?orderDate');
+  const isCameraTexts = (query: string) => query.includes('SELECT DISTINCT ?root ?link');
+
+  it('starts the votes of a bill with a Camera phase before its details finish', async () => {
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7700, 7701);
+    const requests = installSenateFake(
+      bill,
+      {},
+      { cameraAct, answer: senateFinalVotes(root, 'S.7700', 1100) },
+    );
+    const result = expectParity(await runToolContract(getBillTool, { key }));
+    expect(sourceChambers(result)).toEqual(['camera', 'senato']);
+    expect(result).toMatchObject({
+      key_votes: [{ key: 'senato:19-1100-2' }, { key: 'senato:19-1100-1' }],
+    });
+    const firstVote = requests.findIndex(({ query, chamber }) => isCameraVoteQuery(query, chamber));
+    const cameraTexts = requests.findIndex(({ query }) => isCameraTexts(query));
+    expect(firstVote).toBeGreaterThanOrEqual(0);
+    expect(cameraTexts).toBeGreaterThan(firstVote);
+  });
+
+  it.each([
+    { when: 'at the act lookup', senateNum: 7710, fails: () => true, details: 1 },
+    { when: 'mid-hydration', senateNum: 7712, fails: isCameraTexts, details: undefined },
+  ])(
+    'drops a Camera vote request that never answers once Camera details fail $when',
+    async ({ senateNum, fails, details }) => {
+      // Deadlines never expire here, so only an abort can release the stalled request.
+      captureDeadlines();
+      const { bill, root, key, cameraAct } = billWithCameraPhase(senateNum, senateNum + 1);
+      const requests = installSenateFake(
+        bill,
+        {},
+        {
+          cameraAct,
+          stall: isCameraVoteQuery,
+          fail: (query, chamber) =>
+            chamber === 'camera' && fails(query) ? unavailable() : undefined,
+          answer: senateFinalVotes(root, `S.${senateNum}`, senateNum),
+        },
+      );
+      const args = { key, include: ['all_votes' as const], limit: 1 };
+      const first = expectParity(await runToolContract(getBillTool, args));
+      expect(first).toMatchObject({
+        phases: [{ key }, { key: `19:C.${senateNum + 1}`, uri: ddl(60_000 + senateNum + 1) }],
+        key_votes: [{ key: `senato:19-${senateNum}-2` }, { key: `senato:19-${senateNum}-1` }],
+        all_votes: { items: [{ key: `senato:19-${senateNum}-2` }] },
+      });
+      expect(sourceChambers(first)).toEqual(['senato']);
+      expect(partialSourceNotices(first)).toEqual([cameraOmitted]);
+      const votes = requests.filter(({ query, chamber }) => isCameraVoteQuery(query, chamber));
+      expect(votes).toMatchObject([{ aborted: true }]);
+      if (details) expect(cameraRequestKinds(requests).details).toBe(details);
+
+      const sent = cameraRequestKinds(requests);
+      const second = expectParity(
+        await runToolContract(getBillTool, { ...args, cursor: continuation(first) }),
+      );
+      expect(second).toMatchObject({
+        all_votes: { items: [{ key: `senato:19-${senateNum}-1` }], next_cursor: null },
+      });
+      expect(partialSourceNotices(second)).toEqual([cameraOmitted]);
+      expect(cameraRequestKinds(requests)).toEqual(sent);
+    },
+  );
+
+  /** One Camera final vote, published on the act: its root, then its records. */
+  const cameraFinalVote = (id: number) => {
+    const vote = `${camera}votazione.rdf/vs19_${id}_001`;
+    return (query: string, chamber: Chamber): Row[] | undefined => {
+      if (chamber !== 'camera') return;
+      if (isVoteRoots(query)) return [{ v: uri(vote), orderDate: literal('20250401') }];
+      if (!query.includes(vote)) return;
+      return query.includes('?property')
+        ? [{ v: uri(vote), property: uri(`${dc}date`), value: literal('20250401') }]
+        : [];
+    };
+  };
+  const isCameraVoteRecords = (query: string, chamber: Chamber) =>
+    chamber === 'camera' && query.includes(`${camera}votazione.rdf/`);
+
+  it('asks Camera for no more votes once its details fail, while the Senate details still load', async () => {
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7714, 7715);
+    // Enough phases that the Senate details take several batches.
+    const phases = Array.from({ length: 30 }, (_, i) => ({
+      key: `S.${i + 200}`,
+      uri: ddl(77_200 + i),
+    }));
+    const senateVotes = senateFinalVotes(root, 'S.7714', 7714);
+    const cameraVotes = cameraFinalVote(7714);
+    const requests = installSenateFake(
+      { ...bill, phases: [...bill.phases, ...phases] },
+      {},
+      {
+        cameraAct,
+        fail: (query, chamber) =>
+          chamber === 'camera' && query.includes('SELECT DISTINCT ?root ?title')
+            ? unavailable()
+            : undefined,
+        answer: (query, chamber) => senateVotes(query, chamber) ?? cameraVotes(query, chamber),
+      },
+    );
+    const result = expectParity(await runToolContract(getBillTool, { key }));
+    expect(collectionRequests(requests, 'osr:iniziativa').length).toBeGreaterThan(1);
+    expect(sourceChambers(result)).toEqual(['senato']);
+    expect(requests.filter(({ chamber }) => chamber === 'camera')).toHaveLength(2);
+    expect(cameraRequestKinds(requests)).toEqual({ details: 1, votes: 1 });
+    expect(partialSourceNotices(result)).toMatchObject([
+      { message: expect.stringContaining('Only Senate index records and votes are covered') },
+    ]);
+  });
+
+  it('queues the Senate votes of a bill with a Camera phase behind its Senate details', async () => {
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7718, 7719);
+    // Enough phases that the Senate details take several batches, under one 30 s deadline.
+    const phases = Array.from({ length: 30 }, (_, i) => ({
+      key: `S.${i + 240}`,
+      uri: ddl(77_240 + i),
+    }));
+    const requests = installSenateFake(
+      { ...bill, phases: [...bill.phases, ...phases] },
+      {},
+      { cameraAct, answer: senateFinalVotes(root, 'S.7718', 7718) },
+    );
+    const result = expectParity(await runToolContract(getBillTool, { key }));
+    expect(result).toMatchObject({
+      key_votes: [{ key: 'senato:19-7718-2' }, { key: 'senato:19-7718-1' }],
+    });
+    const senateReads = requests.filter(({ chamber }) => chamber === 'senato');
+    const firstVote = senateReads.findIndex(({ query }) => isVoteRoots(query));
+    const lastDetail = senateReads.findLastIndex(({ query }) => query.includes(' AS ?sort)'));
+    expect(collectionRequests(requests, 'osr:iniziativa').length).toBeGreaterThan(1);
+    expect(firstVote).toBeGreaterThan(lastDetail);
+  });
+
+  it('keeps the Camera details when Camera vote records never answer', async () => {
+    const deadlines = captureDeadlines();
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7716, 7717);
+    const senateVotes = senateFinalVotes(root, 'S.7716', 7716);
+    const cameraVotes = cameraFinalVote(7716);
+    /** Resolves once no further request can go out without an answer or a deadline. */
+    const quiet = async () => {
+      for (let sent = -1; sent !== requests.length; ) {
+        sent = requests.length;
+        for (let turn = 0; turn < 20; turn += 1)
+          await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    };
+    const requests = installSenateFake(
+      bill,
+      {},
+      {
+        cameraAct,
+        // The act lookup answers last, so every vote read that can start has started.
+        delay: (query, chamber) =>
+          chamber === 'camera' && query.includes('SELECT DISTINCT ?root ?title')
+            ? quiet()
+            : undefined,
+        stall: isCameraVoteRecords,
+        answer: (query, chamber) => senateVotes(query, chamber) ?? cameraVotes(query, chamber),
+      },
+    );
+    const read = runToolContract(getBillTool, { key });
+    await quiet();
+    await quiet();
+    for (const { ms, controller } of deadlines)
+      if (ms === 25_000) controller.abort(new DOMException('Deadline expired', 'TimeoutError'));
+    const result = expectParity(await read);
+    expect(requests.some(({ query, chamber }) => isCameraVoteRecords(query, chamber))).toBe(true);
+    expect(result).toMatchObject({ phases: [{ key }, { key: '19:C.7717', uri: cameraAct }] });
+    expect(sourceChambers(result)).toEqual(['camera', 'senato']);
+    expect(partialSourceNotices(result)).toMatchObject([
+      {
+        chamber: 'camera',
+        reason: 'upstream_timeout',
+        message: expect.stringContaining('Camera votes could not be read'),
+      },
+    ]);
+  });
+
+  it('keeps the Camera details and reads the Senate votes once when only Camera votes fail', async () => {
+    const { bill, root, key, cameraAct } = billWithCameraPhase(7720, 7721);
+    const requests = installSenateFake(
+      bill,
+      {},
+      {
+        cameraAct,
+        fail: (query, chamber) => (isCameraVoteQuery(query, chamber) ? unavailable() : undefined),
+        answer: senateFinalVotes(root, 'S.7720', 1120),
+      },
+    );
+    const result = expectParity(
+      await runToolContract(getBillTool, { key, include: ['all_votes'], limit: 1 }),
+    );
+    expect(result).toMatchObject({ phases: [{ key }, { key: '19:C.7721', uri: cameraAct }] });
+    expect(sourceChambers(result)).toEqual(['camera', 'senato']);
+    expect(partialSourceNotices(result)).toEqual([cameraOmitted]);
+    const cursor = JSON.parse(Buffer.from(continuation(result), 'base64url').toString('utf8'));
+    expect(cursor.after).toHaveProperty('coverage');
+    expect(cursor.after).not.toHaveProperty('cameraDetailsOmitted');
+    const senateVoteReads = requests
+      .filter(({ query, chamber }) => chamber === 'senato' && isVoteRoots(query))
+      .map(({ query }) => query);
+    expect(new Set(senateVoteReads).size).toBe(senateVoteReads.length);
+  });
+
+  it.each([
+    {
+      read: 'Senate votes',
+      other: 'Camera details',
+      senateNum: 7730,
+      fail: (query: string, chamber: Chamber) =>
+        chamber === 'senato' && isVoteRoots(query) ? unavailable() : undefined,
+      stall: (query: string, chamber: Chamber) => chamber === 'camera' && isCameraTexts(query),
+      error: { reason: 'upstream_unavailable', chamber: 'senato' },
+    },
+    {
+      read: 'Camera details',
+      other: 'Camera votes',
+      senateNum: 7740,
+      fail: (query: string, chamber: Chamber) =>
+        chamber === 'camera' && isCameraTexts(query) ? templateError() : undefined,
+      stall: isCameraVoteQuery,
+      error: { reason: 'template_error', chamber: 'camera' },
+    },
+  ])(
+    'fails with the $read error and stops the $other read still running',
+    async ({ senateNum, fail, stall, error }) => {
+      captureDeadlines();
+      const { bill, root, key, cameraAct } = billWithCameraPhase(senateNum, senateNum + 1);
+      const requests = installSenateFake(
+        bill,
+        {},
+        {
+          cameraAct,
+          fail,
+          stall,
+          answer: senateFinalVotes(root, `S.${senateNum}`, senateNum),
+        },
+      );
+      const result = await runToolContract(getBillTool, { key });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { error: { data: error } },
+      });
+      const sent = requests.length;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(requests).toHaveLength(sent);
+      const stalled = requests.filter(({ query, chamber }) => stall(query, chamber));
+      expect(stalled.length).toBeGreaterThan(0);
+      expect(stalled.every(({ aborted }) => aborted)).toBe(true);
+    },
+  );
 });

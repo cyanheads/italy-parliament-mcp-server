@@ -197,6 +197,9 @@ async function planSource(
   };
 }
 
+/** What a chamber's vote roots or records wait for before they are requested. */
+type VoteHold = (chamber: Chamber, read: 'roots' | 'records') => Promise<void> | undefined;
+
 async function loadVotePage(
   plans: readonly SourcePlan[],
   filter: VoteFilters,
@@ -205,6 +208,7 @@ async function loadVotePage(
   memberRequested: boolean,
   allowPartial: boolean,
   signal: AbortSignal,
+  hold?: VoteHold,
 ) {
   const planByChamber = new Map(plans.map((plan) => [plan.chamber, plan]));
   const reads = await readChambers(
@@ -215,6 +219,7 @@ async function loadVotePage(
       const plan = planByChamber.get(chamber);
       if (!plan || (memberRequested && !plan.member))
         throw new Error('Vote source requires an eligible member identity.');
+      await hold?.(chamber, 'roots');
       const [roots, summary] = await Promise.all([
         voteRoots(chamber, filter, limit + 1, after, plan.member, signal),
         plan.member ? summarizeVotes(chamber, filter, plan.member, signal) : undefined,
@@ -241,6 +246,7 @@ async function loadVotePage(
         const keys = page.items
           .filter(({ key }) => key.startsWith(`${chamber}:`))
           .map(({ key }) => parseVoteKey(key));
+        await hold?.(chamber, 'records');
         const records = await hydrateVotes(
           chamber,
           keys,
@@ -518,6 +524,7 @@ type BillVoteSelection = {
   cursor?: string;
   cameraDetailsOmitted?: PartialCoverage;
   termSourceMissing?: Chamber;
+  hold?: VoteHold;
 };
 type BillVotes = {
   key_votes: VoteRow[];
@@ -606,6 +613,7 @@ export async function findBillVotes(
         false,
         false,
         signal,
+        options.hold,
       );
       for (const chamber of page.covered) covered.add(chamber);
       return page;
