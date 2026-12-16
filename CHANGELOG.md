@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.6](changelog/0.2.x/0.2.6.md) — 2026-12-16
+
+Merge signatories that both chambers publish for a Camera bill phase, restore concurrent vote reads in itparl_get_bill, name a blank cursor in itparl_search_members, and find Camera oversight acts by their printed hyphen number (2-00001 finds 2/00001).
+
 ## [0.2.5](changelog/0.2.x/0.2.5.md) — 2026-12-13
 
 Add exact act-number filtering to itparl_search_questions, degrade itparl_get_bill on Camera outages, pre-validate bill vote cursors, surface partial current-term notices, and harden presiding links, debate speaker filters, and upstream URI parsing.
