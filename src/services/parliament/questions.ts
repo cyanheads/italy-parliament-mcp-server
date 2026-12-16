@@ -102,6 +102,18 @@ function typeFilter(type: string) {
   return `FILTER(LCASE(STR(?kind))=${rdfLiteral(type.toLowerCase())})`;
 }
 
+/**
+ * Match an act's published number. Camera prints a hyphen after the type digit (`2-00001`) of a
+ * number it publishes with a slash, so its query takes that form either way. Any other hyphen
+ * belongs to the number, as in agenda motion `9/01038-A/001`.
+ */
+function numberFilter(chamber: Chamber, number: string) {
+  const slashed = chamber === 'camera' ? number.replace(/^(\d)-(?=\d+$)/u, '$1/') : number;
+  return slashed === number
+    ? `FILTER(STR(?number)=${rdfLiteral(number)})`
+    : `FILTER(STR(?number) IN (${rdfLiteral(number)}, ${rdfLiteral(slashed)}))`;
+}
+
 function criteria(
   chamber: Chamber,
   input: Pick<
@@ -115,7 +127,7 @@ function criteria(
     `${actPattern[chamber]} ; ${cam ? 'dc:identifier ?number . OPTIONAL { ?act ocd:startDate ?day }' : 'osr:numero ?number . OPTIONAL { ?act osr:dataPresentazione ?day }'}`,
   ];
   if (input.legislature !== undefined) clauses.push(legislatureFilter(chamber, input.legislature));
-  if (input.number) clauses.push(`FILTER(STR(?number)=${rdfLiteral(input.number)})`);
+  if (input.number) clauses.push(numberFilter(chamber, input.number));
   if (input.type) clauses.push(typeFilter(input.type));
   if (input.date_from)
     clauses.push(

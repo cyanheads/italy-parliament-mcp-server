@@ -344,7 +344,7 @@ export const bundledReference = {
       match_mode: 'exact',
       example: '4-03821',
       detail:
-        'Match the exact published act number, preserving leading zeroes and chamber punctuation (for example 2/19100 on Camera or 4-03821 on Senate).',
+        'Match the exact published act number, preserving leading zeroes and chamber punctuation (for example 2/19100 on Camera or 4-03821 on Senate). Camera also accepts the hyphen it prints after the type digit (2-19100), so 4-03821 can match an act in each chamber.',
     },
     {
       tool: 'itparl_search_questions',

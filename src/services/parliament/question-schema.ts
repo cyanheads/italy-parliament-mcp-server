@@ -19,7 +19,7 @@ export const questionInput = z.strictObject({
       'Legislature to search. Oversight acts begin in Republic term 7 for Camera and 13 for Senate.',
     ),
   number: text.describe(
-    'Exact published act number, preserving punctuation and leading zeroes, for example 2/19100 on Camera or 4-03821 on Senate.',
+    'Exact published act number, preserving punctuation and leading zeroes, for example 2/19100 on Camera or 4-03821 on Senate. Camera also accepts the hyphen it prints after the type digit, as in 2-19100.',
   ),
   type: text.describe(
     'Full published type from question_types, matched case-insensitively, for example interpellanza.',

@@ -2,7 +2,7 @@
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { searchQuestionsTool } from '@/mcp-server/tools/definitions/search-questions.tool.js';
 import { parseMemberId } from '@/services/parliament/identifiers.js';
 import { countSignedQuestions } from '@/services/parliament/questions.js';
@@ -930,9 +930,114 @@ it('filters oversight acts by exact printed number on Camera, Senate, and both c
     ({ chamber, query }) =>
       chamber === 'camera' &&
       query.includes('SELECT DISTINCT ?act ?number') &&
-      query.includes('FILTER(STR(?number)="4-03821")'),
+      query.includes('FILTER(STR(?number) IN ("4-03821", "4/03821"))'),
   );
   expect(cameraBothRoots).toHaveLength(1);
+});
+
+describe('printed hyphen form of a Camera act number (#62)', () => {
+  const act = (chamber: 'camera' | 'senato', id: string, number: string) => ({
+    act: uri(chamber === 'camera' ? `${camera}aic.rdf/${id}` : `${senate}sindacatoispettivo/${id}`),
+    number: literal(number),
+    kind: literal('Interrogazione'),
+    term: chamber === 'camera' ? uri(`${camera}legislatura.rdf/repubblica_19`) : literal('19'),
+    day: literal(chamber === 'camera' ? '20260615' : '2026-06-14'),
+  });
+  /** Each chamber matches `number` on its published spelling, character for character. */
+  const published = {
+    camera: [
+      act('camera', 'aic2_62001_19', '2/62001'),
+      act('camera', 'aic4_62821_19', '4/62821'),
+      act('camera', 'aic9_01038A_19', '9/01038-A/001'),
+      act('camera', 'aic2_62301_19', '2-62301'),
+    ],
+    senato: [act('senato', '1962821', '4-62821')],
+  };
+  function install() {
+    const sent: string[] = [];
+    installSparqlFixture((query, chamber) => {
+      const filter = /FILTER\(STR\(\?number\)(?:=| IN )\(?("[^)]*")\)/u.exec(query)?.[1];
+      if (filter === undefined) return [];
+      if (chamber === 'camera') expect(cameraGatewayRefusals(query)).toEqual([]);
+      const numbers = [...filter.matchAll(/"([^"]*)"/gu)].map(([, number]) => number);
+      sent.push(`${chamber} ${numbers.join(' ')}`);
+      return published[chamber].filter((row) => numbers.includes(row.number.value));
+    });
+    return sent;
+  }
+  const found = async (input: Record<string, unknown>) =>
+    (
+      expectParity(await runToolContract(searchQuestionsTool, { legislature: 19, ...input }))
+        .items as { chamber: string; number: string }[]
+    ).map(({ chamber, number }) => `${chamber} ${number}`);
+
+  it.each([
+    {
+      chamber: 'camera',
+      number: '2-62001',
+      sent: ['camera 2-62001 2/62001'],
+      items: ['camera 2/62001'],
+    },
+    {
+      // An act published with the hyphen itself is still found as typed.
+      chamber: 'camera',
+      number: '2-62301',
+      sent: ['camera 2-62301 2/62301'],
+      items: ['camera 2-62301'],
+    },
+    {
+      // An agenda motion's number carries a hyphen of its own.
+      chamber: 'camera',
+      number: '9/01038-A/001',
+      sent: ['camera 9/01038-A/001'],
+      items: ['camera 9/01038-A/001'],
+    },
+    { chamber: 'camera', number: '9-01038-A/001', sent: ['camera 9-01038-A/001'], items: [] },
+    { chamber: 'camera', number: '12-62001', sent: ['camera 12-62001'], items: [] },
+    { chamber: 'camera', number: '2-', sent: ['camera 2-'], items: [] },
+    {
+      chamber: 'both',
+      number: '4-62821',
+      sent: ['camera 4-62821 4/62821', 'senato 4-62821'],
+      items: ['camera 4/62821', 'senato 4-62821'],
+    },
+    { chamber: 'senato', number: '4/62821', sent: ['senato 4/62821'], items: [] },
+  ])('searches $chamber for $number', async ({ chamber, number, sent, items }) => {
+    const requested = install();
+    expect((await found({ chamber, number })).sort()).toEqual(items);
+    expect(requested.sort()).toEqual(sent);
+  });
+
+  it('returns the same Camera act for both spellings and binds the cursor to the typed one', async () => {
+    install();
+    const input = { chamber: 'camera', legislature: 19 } as const;
+    const hyphen = expectParity(
+      await runToolContract(searchQuestionsTool, { ...input, number: '2-62001' }),
+    );
+    expect(hyphen.items).toMatchObject([{ key: 'camera:aic2_62001_19', number: '2/62001' }]);
+    expect(
+      expectParity(await runToolContract(searchQuestionsTool, { ...input, number: '2/62001' })),
+    ).toEqual(hyphen);
+
+    const rows = ['aic2_62101_19', 'aic2_62101_18'].map((id) => act('camera', id, '2/62101'));
+    const requests = installSparqlFixture((query) =>
+      query.includes('FILTER(STR(?number) IN ("2-62101", "2/62101"))') ? rows : [],
+    );
+    const first = expectParity(
+      await runToolContract(searchQuestionsTool, { ...input, number: '2-62101', limit: 1 }),
+    );
+    const before = requests.length;
+    const crossed = await runToolContract(searchQuestionsTool, {
+      ...input,
+      number: '2/62101',
+      limit: 1,
+      cursor: continuation(first),
+    });
+    expect(crossed.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(requests).toHaveLength(before);
+  });
 });
 
 it('paginates number matches across legislatures when legislature is omitted and enforces cursor binding', async () => {
@@ -944,7 +1049,11 @@ it('paginates number matches across legislatures when legislature is omitted and
     else expect(senateGetUrlLength(query)).toBeLessThanOrEqual(senateGetUrlMaxBytes);
 
     if (query.includes('SELECT DISTINCT ?act ?number')) {
-      expect(query).toContain('FILTER(STR(?number)="4-00100")');
+      expect(query).toContain(
+        chamber === 'camera'
+          ? 'FILTER(STR(?number) IN ("4-00100", "4/00100"))'
+          : 'FILTER(STR(?number)="4-00100")',
+      );
       expect(query).not.toContain('FILTER(?term=');
       if (chamber === 'senato') {
         if (query.includes('STR(?day)<"2020-05-01"')) return [];
@@ -979,7 +1088,7 @@ it('paginates number matches across legislatures when legislature is omitted and
       return [
         {
           act: uri(act18),
-          number: literal('4-00100'),
+          number: literal('4/00100'),
           kind: literal('INTERROGAZIONE'),
           term: uri(`${camera}legislatura.rdf/repubblica_18`),
           day: literal('20200501'),
@@ -1007,7 +1116,7 @@ it('paginates number matches across legislatures when legislature is omitted and
   expect(first).toMatchObject({
     items: [
       { key: 'senato:190100', legislature: 19, number: '4-00100', date: '2024-03-10' },
-      { key: 'camera:aic4_00100_18', legislature: 18, number: '4-00100', date: '2020-05-01' },
+      { key: 'camera:aic4_00100_18', legislature: 18, number: '4/00100', date: '2020-05-01' },
     ],
     next_cursor: expect.any(String),
     notices: [],
