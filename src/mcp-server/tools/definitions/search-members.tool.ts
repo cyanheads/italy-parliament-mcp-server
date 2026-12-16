@@ -46,7 +46,7 @@ export const searchMembersTool = tool('itparl_search_members', {
     },
   ],
   handler(input, ctx) {
-    return runSearchWithBlankFilterNotice(input, ['group_id', 'query'], (filters) =>
+    return runSearchWithBlankFilterNotice(input, ['cursor', 'group_id', 'query'], (filters) =>
       searchMembers(filters, ctx.signal),
     );
   },

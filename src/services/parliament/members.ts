@@ -65,9 +65,7 @@ export const memberSearchInputSchema = z.strictObject({
     .optional()
     .describe('Restrict to active mandates in the current legislature.'),
   ...pageInputShape,
-  cursor: optionalText
-    .transform((value) => value || undefined)
-    .describe('Continue from next_cursor with the same filters.'),
+  cursor: optionalText.describe('Continue from next_cursor with the same filters.'),
 });
 const memberSummarySchema = memberIdentitySchema.extend({
   chambers: z.array(chamberSchema).describe('Chambers with published mandates.'),

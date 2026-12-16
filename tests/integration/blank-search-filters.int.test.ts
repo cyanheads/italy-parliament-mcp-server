@@ -10,8 +10,10 @@ import { searchVotesTool } from '@/mcp-server/tools/definitions/search-votes.too
 import { noticeSchema } from '@/services/parliament/pagination.js';
 import {
   camera,
+  continuation,
   expectParity,
   installSparqlFixture,
+  literal,
   resultText,
   uri,
 } from './parliament-contract-fixture.js';
@@ -37,7 +39,7 @@ const cases = [
   {
     tool: searchMembersTool,
     filters: { chamber: 'camera', legislature: 14 },
-    blanks: { group_id: ' ', query: '\t' },
+    blanks: { cursor: ' ', group_id: ' ', query: '\t' },
   },
   {
     tool: searchQuestionsTool,
@@ -82,3 +84,67 @@ it.each([searchBillsTool, searchVotesTool, searchDebatesTool, searchQuestionsToo
     expect(requests).toHaveLength(0);
   },
 );
+
+it.each(['', '   '])(
+  'returns page 1 and names a blank itparl_search_members cursor %j in the notice (#59)',
+  async (cursor) => {
+    const people = [
+      { person: `${camera}persona.rdf/p590001`, surname: 'Bianchi' },
+      { person: `${camera}persona.rdf/p590002`, surname: 'Rossi' },
+    ];
+    installSparqlFixture((query) => {
+      if (query.includes('SELECT DISTINCT ?person ?last'))
+        return people
+          .filter(({ surname }) => surname === 'Rossi' || !query.includes('"bianchi"'))
+          .map(({ person, surname }) => ({
+            person: uri(person),
+            last: literal(surname.toLowerCase()),
+            first: literal('ada'),
+            uri: literal(person),
+          }));
+      return people
+        .filter(({ person }) => query.includes(`<${person}>`) && query.includes('?given ?surname'))
+        .map(({ person, surname }) => ({
+          person: uri(person),
+          given: literal('Ada'),
+          surname: literal(surname),
+        }));
+    });
+    const filters = { chamber: 'camera', legislature: 15, limit: 1 } as const;
+    const omitted = expectParity(await runToolContract(searchMembersTool, filters));
+    const supplied = expectParity(await runToolContract(searchMembersTool, { ...filters, cursor }));
+    const blankNotice = {
+      code: 'blank_filter_ignored',
+      message: 'Ignored blank filters: cursor.',
+    };
+    expect(omitted.items).toMatchObject([{ member_id: 'camera:590001' }]);
+    expect(omitted.notices).not.toContainEqual(blankNotice);
+    expect(supplied).toEqual({
+      ...omitted,
+      notices: [...noticeSchema.array().parse(omitted.notices), blankNotice],
+    });
+
+    // A valid cursor still pages, padded or not, with no notice about it.
+    const next = continuation(omitted);
+    const second = expectParity(
+      await runToolContract(searchMembersTool, { ...filters, cursor: next }),
+    );
+    expect(
+      expectParity(await runToolContract(searchMembersTool, { ...filters, cursor: ` ${next} ` })),
+    ).toEqual(second);
+    expect(second.items).toMatchObject([{ member_id: 'camera:590002' }]);
+    expect(second.notices).not.toContainEqual(
+      expect.objectContaining({ code: 'blank_filter_ignored' }),
+    );
+  },
+);
+
+it('rejects a malformed itparl_search_members cursor before any request', async () => {
+  const requests = installSparqlFixture(() => []);
+  const result = await runToolContract(searchMembersTool, { cursor: 'not-a-cursor' });
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+  });
+  expect(requests).toHaveLength(0);
+});
